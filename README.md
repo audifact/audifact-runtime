@@ -1,0 +1,175 @@
+# audifact-runtime
+
+A client-side proxy that requires an Audifact receipt before an MCP tool call runs.
+
+The harness points its MCP server address at this process. This process writes a decision to Audifact, waits for an `event_hash`, and only then forwards `tools/call` to the real MCP server. When the tool returns or fails, it writes an outcome linked with `decision_event_hash`.
+
+Setup messages, tool listings, and reads are forwarded as they are. Only `tools/call` is gated.
+
+This package does not change the Audifact server. It talks to the server as a client, using [audifact-sdk](https://github.com/audifact/audifact-sdk) 0.5.0.
+
+## Install
+
+Python 3.10 or newer.
+
+```bash
+pip install "audifact-runtime @ git+ssh://git@github.com/audifact/audifact-runtime.git"
+```
+
+From a checkout:
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+```
+
+## API key
+
+The Audifact API key is read from the environment. It is not written to the ledger, and it is not forwarded to the tool server.
+
+```bash
+export AUDIFACT_API_KEY="paste-your-key-here"
+```
+
+Optional settings:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AUDIFACT_BASE_URL` | `https://api.audifact.io` | Audifact API origin |
+| `AUDIFACT_AGENT_NAME` | `audifact-runtime` | Agent name on each receipt |
+| `AUDIFACT_TIMEOUT` | `10` | Seconds to wait for a decision or outcome receipt |
+| `AUDIFACT_PRIVATE_KEY_PATH` | unset | Use your own Ed25519 seed instead of managed signing |
+
+`AUDIFACT_TIMEOUT` must be a number greater than zero.
+
+## Point a harness at the proxy
+
+### Local server (stdio)
+
+The harness starts `audifact-runtime`. The runtime starts the real server.
+
+```bash
+audifact-runtime stdio -- python server.py
+```
+
+A typical MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "tools": {
+      "command": "audifact-runtime",
+      "args": ["stdio", "--", "python", "server.py"],
+      "env": {
+        "AUDIFACT_API_KEY": "paste-your-key-here"
+      }
+    }
+  }
+}
+```
+
+Frames are MCP `Content-Length` messages on stdin and stdout. The tool server's own stderr is left attached to this process.
+
+### Remote server (streamable HTTP)
+
+```bash
+audifact-runtime http --listen 127.0.0.1:8765 --upstream http://127.0.0.1:3000/mcp
+```
+
+Point the harness at `http://127.0.0.1:8765/mcp`.
+
+The listen path is not appended. Every request is forwarded to the `--upstream` URL. `POST` bodies that are not JSON are refused, so a call cannot skip the gate by sending a body this process cannot read. `GET` and `DELETE` are forwarded.
+
+Headers from the harness, including a tool-server `X-API-Key` or `Mcp-Session-Id`, are forwarded to the upstream server. The Audifact API key stays on the Audifact request only.
+
+A gated `tools/call` answer is returned as JSON. If the upstream speaks server-sent events, the runtime reads the JSON-RPC object out of that stream and returns it as JSON. Other requests are returned with the upstream status and body.
+
+## What is stored
+
+Arguments and results are not sent to Audifact. Each receipt stores a short label (the tool name, at most 80 characters) and a SHA-256.
+
+The decision hash is `tool_call_sha256`. It uses the same byte rules as the code-execution `result_sha256`: UTF-8 of `json.dumps(value, sort_keys=True, separators=(",", ":"))`, no trailing newline.
+
+The hashed value is `{"arguments": <arguments>, "tool": <tool name>}`.
+
+Worked example. Tool `weather`, arguments `{"city": "Paris"}`:
+
+```text
+{"arguments":{"city":"Paris"},"tool":"weather"}
+tool_call_sha256 = 653758100348c2e289eed243cb27cd8baf93a63c10d4e5334f560b282681c1b8
+```
+
+The outcome hash is `result_sha256` of the JSON value the tool returned. For the proxy, that value is the upstream JSON-RPC response.
+
+```text
+{"ok":true,"temp_c":18}
+result_sha256 = b6306ee17809f52ccf6e879756d7156e01a0279b4715d0dfaafa96fa197503fe
+```
+
+Decision fields:
+
+- `decision_type`: `tool_call`
+- `decision_label` and `decision_value`: the short tool name
+- `context_json.tool_call_sha256`
+- `context_json.tool_name`: the same short label
+
+Outcome fields:
+
+- `outcome_type`: `tool_result`
+- `outcome_value`: `1.0` when the call returned, `0.0` when it failed
+- `outcome_label`: `ok` or `failed`
+- `decision_event_hash`: the decision this outcome belongs to
+- `output_json.result_sha256`
+- `output_json.status`: `ok` or `error`
+- `output_json.tool_name`
+
+These fields go in the private `context_json` and `output_json`. The runtime does not set `public_context_json` or `public_output_json`.
+
+A failed tool still gets an outcome. If the tool raises, the hash covers only `{"error_type": "<exception class>"}`. The exception message is not stored and is not returned to the harness. The harness sees `The tool failed.` An MCP result with `isError: true`, or a JSON-RPC `error`, is a failure outcome too, and the harness still receives the upstream response.
+
+If the tool returns a value that is not JSON, the outcome is a failure and the hash covers `{"error_type": "result_not_json"}`.
+
+## When the tool does not run
+
+The tool runs only if Audifact returns a 64-character hex `event_hash` before the timeout.
+
+If Audifact times out, returns an error, or rejects the decision, the tool is not called. The caller gets a short error that says why. Rejection text includes a status code, not the response body.
+
+If the receipt arrives after the timeout, the tool still does not run. A decision can exist for a call that did not run, and that decision may have no outcome.
+
+If the outcome write fails after the tool has already run, the caller still receives the tool response. The runtime prints one line on stderr. It does not turn that response into an error, because a harness retry would run the tool again. That call can have a decision and no outcome.
+
+The timeout covers the wait for Audifact. The wait for the tool server itself has no limit.
+
+## Signing
+
+Managed signing is the default. The client sends the API key and the agent name. Audifact holds the agent key and signs the decision and the outcome. The runtime never sees that private key.
+
+To sign on this machine instead, set `AUDIFACT_PRIVATE_KEY_PATH` to a file that contains one line: the base64 Ed25519 seed from `AudifactClient.generate_keypair()["private_key"]` (32 bytes). The runtime signs each decision and each outcome with that key and registers the matching public key on the agent. The private key is not written to the ledger, to logs, or to this repo.
+
+```bash
+python -c 'from audifact import AudifactClient; from pathlib import Path; Path("agent.key").write_text(AudifactClient.generate_keypair()["private_key"] + "\n")'
+export AUDIFACT_PRIVATE_KEY_PATH="$PWD/agent.key"
+```
+
+Keep that file readable only by the user who runs the proxy. `*.key` is listed in `.gitignore`.
+
+Agent registration uses the SDK `POST /agents` call, which sends the public key with the API key. The signed requests are the decision and the outcome.
+
+Use the same signing mode for a decision and its outcome. Managed and client-signed events are different keys. This process uses one mode for both, chosen at startup.
+
+## Limit
+
+Whoever controls the machine can bypass this proxy. They can point the harness at the real server, or change the process so it calls the tool without waiting. A bypass shows up when a reviewer has a second record of the call. The reviewer compares that record with the ledger and can see a missing receipt, or a hash that does not match the call.
+
+Hashes are useful only when that second record exists. Audifact stores the digest, not the arguments or the result.
+
+This version does not gate tools a harness runs itself, and it does not ship framework adapters or a TypeScript client. A server request that asks the harness a question in the middle of a `tools/call` is not relayed back into that wait.
+
+## Tests
+
+```bash
+pytest
+```
+
+Tests use a fake Audifact and a fake tool server. They do not call a live Audifact API.

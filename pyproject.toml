@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audifact-runtime"
+version = "0.1.0"
+description = "Require an Audifact receipt before an MCP tool call runs."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "audifact-sdk @ git+https://github.com/audifact/audifact-sdk.git@v0.5.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+audifact-runtime = "audifact_runtime.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/audifact/audifact-runtime"
+Repository = "https://github.com/audifact/audifact-runtime"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
