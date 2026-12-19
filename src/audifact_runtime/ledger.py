@@ -102,6 +102,41 @@ def _event_hash_from_mapping(payload: Any) -> str | None:
     return None
 
 
+def _tool_error_code(result: dict[str, Any]) -> str:
+    """A refusal code from an MCP tool error. The message body is not copied."""
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        code = structured.get("code")
+        if code not in (None, "") and not isinstance(code, (dict, list)):
+            return _safe_code(code)
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            if not isinstance(text, str):
+                continue
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                code = parsed.get("code")
+                if code not in (None, "") and not isinstance(code, (dict, list)):
+                    return _safe_code(code)
+            head, sep, _rest = text.partition(":")
+            token = head.strip()
+            if (
+                sep
+                and token.isascii()
+                and token
+                and all(ch.isupper() or ch.isdigit() or ch == "_" for ch in token)
+            ):
+                return _safe_code(token)
+    return "REJECTED"
+
+
 def _event_hash_from_mcp(envelope: Any) -> str:
     if not isinstance(envelope, dict):
         raise ReceiptError(DECISION_MISSING, kind="rejected")
@@ -110,12 +145,21 @@ def _event_hash_from_mcp(envelope: Any) -> str:
         err = envelope["error"]
         if isinstance(err, dict) and isinstance(err.get("code"), (str, int)):
             code = _safe_code(err["code"])
-        raise ReceiptError(MANAGED_DECISION_REJECTED.format(code=code), kind="rejected")
+        raise ReceiptError(
+            MANAGED_DECISION_REJECTED.format(code=code),
+            kind="rejected",
+            code=code,
+        )
     result = envelope.get("result")
     if not isinstance(result, dict):
         raise ReceiptError(DECISION_MISSING, kind="rejected")
     if result.get("isError") is True:
-        raise ReceiptError(MANAGED_DECISION_REJECTED.format(code="REJECTED"), kind="rejected")
+        code = _tool_error_code(result)
+        raise ReceiptError(
+            MANAGED_DECISION_REJECTED.format(code=code),
+            kind="rejected",
+            code=code,
+        )
     structured = result.get("structuredContent")
     found = _event_hash_from_mapping(structured)
     if found:
@@ -215,9 +259,11 @@ class ManagedLedger:
 
         text = response.text
         if response.status_code >= 400:
+            code = _code_from_http(text)
             raise ReceiptError(
-                MANAGED_DECISION_REJECTED.format(code=_code_from_http(text)),
+                MANAGED_DECISION_REJECTED.format(code=code),
                 kind="rejected",
+                code=code,
             )
         try:
             parsed = response.json()
@@ -270,6 +316,13 @@ class ManagedLedger:
                 raise ReceiptError(
                     "Audifact timed out before the outcome receipt.",
                     kind="timeout",
+                ) from None
+            if exc.kind == "rejected":
+                code = exc.code or "REJECTED"
+                raise ReceiptError(
+                    f"Audifact rejected the outcome ({code}).",
+                    kind="rejected",
+                    code=code,
                 ) from None
             raise
 
@@ -397,10 +450,12 @@ def _raise_sdk(exc: Exception, *, outcome: bool = False) -> None:
             raise ReceiptError(
                 f"Audifact rejected the outcome ({code}).",
                 kind="rejected",
+                code=code,
             ) from None
         raise ReceiptError(
             MANAGED_DECISION_REJECTED.format(code=code),
             kind="rejected",
+            code=code,
         ) from None
     if isinstance(exc, ReceiptError):
         raise exc

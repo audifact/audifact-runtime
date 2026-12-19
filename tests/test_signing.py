@@ -40,7 +40,7 @@ def test_config_timeout_and_defaults():
     assert config.agent_name == "audifact-runtime"
     assert config.timeout == 10.0
     assert config.private_key_path is None
-    assert config.pending_path.endswith("/.local/state/audifact-runtime/pending.json")
+    assert config.pending_path.endswith("/.local/state/audifact-runtime/pending.sqlite")
 
     config = config_from_env(
         {
@@ -345,6 +345,42 @@ def test_managed_rejection_does_not_run_tool(mode):
         assert "NOPE" in result.error
 
 
+def test_managed_outcome_already_recorded_keeps_the_code():
+    httpd, calls = _audi_server("already_recorded")
+    ledger = _managed(httpd)
+    try:
+        with pytest.raises(ReceiptError) as caught:
+            ledger.log_outcome(
+                decision_event_hash="ab" * 32,
+                result_sha256="cd" * 32,
+                success=True,
+                label="weather",
+                timeout=2,
+            )
+    finally:
+        _stop(httpd)
+    assert caught.value.code == "OUTCOME_ALREADY_RECORDED"
+    assert caught.value.kind == "rejected"
+    assert "OUTCOME_ALREADY_RECORDED" in str(caught.value)
+    assert "SUPERSECRETARG" not in str(caught.value)
+    assert "echo" not in str(caught.value)
+    assert calls
+
+
+def test_sdk_outcome_rejection_keeps_the_code():
+    from audifact import AudifactError
+
+    from audifact_runtime.ledger import _raise_sdk
+
+    with pytest.raises(ReceiptError) as caught:
+        _raise_sdk(
+            AudifactError("OUTCOME_ALREADY_RECORDED", "echo SUPERSECRETARG", 400),
+            outcome=True,
+        )
+    assert caught.value.code == "OUTCOME_ALREADY_RECORDED"
+    assert "SUPERSECRETARG" not in str(caught.value)
+
+
 def test_managed_timeout_does_not_run_tool(monkeypatch):
     def boom(*args, **kwargs):
         raise requests.Timeout("slow SUPERSECRETARG")
@@ -435,6 +471,28 @@ def _audi_server(mode):
                         "result": {
                             "isError": True,
                             "content": [{"type": "text", "text": "echo SUPERSECRETARG"}],
+                        },
+                    }
+                ).encode()
+                self._send(200, raw)
+                return
+            if mode == "already_recorded":
+                raw = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "isError": True,
+                            "structuredContent": {
+                                "code": "OUTCOME_ALREADY_RECORDED",
+                                "message": "echo SUPERSECRETARG",
+                            },
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "OUTCOME_ALREADY_RECORDED: echo SUPERSECRETARG",
+                                }
+                            ],
                         },
                     }
                 ).encode()

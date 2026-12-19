@@ -9,7 +9,7 @@ from typing import Any
 import requests
 
 from audifact_runtime.errors import ToolServerError
-from audifact_runtime.gate import Ledger
+from audifact_runtime.gate import Ledger, PendingFlusher
 from audifact_runtime.pending import PendingStore
 from audifact_runtime.proxy import contains_tools_call, encode_reply, proxy_message
 
@@ -149,6 +149,7 @@ def make_handler(
     ledger: Ledger,
     timeout: float,
     pending: PendingStore | None = None,
+    flusher: PendingFlusher | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -209,6 +210,7 @@ def make_handler(
                     ledger,
                     timeout=timeout,
                     pending=pending,
+                    flusher=flusher,
                 )
             except ToolServerError:
                 self._send(
@@ -241,8 +243,9 @@ def serve_http(
     ledger: Ledger,
     timeout: float,
     pending: PendingStore | None = None,
+    flusher: PendingFlusher | None = None,
 ) -> RuntimeHTTPServer:
-    handler = make_handler(upstream, ledger, timeout, pending)
+    handler = make_handler(upstream, ledger, timeout, pending, flusher)
     return RuntimeHTTPServer((host, port), handler)
 
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import sys
 import threading
-import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, Callable, Protocol
 
 from audifact_runtime.errors import ReceiptError
@@ -14,11 +14,15 @@ from audifact_runtime.pending import (
     PendingFileError,
     PendingOutcome,
     PendingStore,
+    as_utc,
+    backoff_seconds,
+    format_utc,
     request_label,
     utc_now,
 )
 
 DEFAULT_TIMEOUT_SECONDS = 10.0
+PENDING_FLUSH_INTERVAL_SECONDS = 30.0
 
 DECISION_TIMEOUT = "Audifact timed out before a receipt. The tool was not run."
 DECISION_ERROR = "Audifact returned an error before a receipt. The tool was not run."
@@ -26,8 +30,7 @@ DECISION_MISSING = "Audifact did not return an event_hash. The tool was not run.
 ARGUMENTS_NOT_JSON = "Tool arguments are not JSON. The tool was not run."
 OUTCOME_TIMEOUT = "Audifact timed out before the outcome receipt."
 OUTCOME_ERROR = "Audifact did not accept the outcome receipt."
-OUTCOME_ATTEMPTS = 3
-OUTCOME_RETRY_PAUSE_SECONDS = 0.25
+_ALREADY_RECORDED = "OUTCOME_ALREADY_RECORDED"
 
 
 class Ledger(Protocol):
@@ -114,6 +117,12 @@ def _tool_succeeded(result: Any) -> bool:
     return True
 
 
+def _already_recorded(code: str | None, message: str | None) -> bool:
+    if code == _ALREADY_RECORDED:
+        return True
+    return bool(message and f"({_ALREADY_RECORDED})" in message)
+
+
 def _write_outcome(
     ledger: Ledger,
     *,
@@ -122,7 +131,8 @@ def _write_outcome(
     success: bool,
     label: str,
     timeout: float,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, str | None]:
+    """One outcome write. Returns the event hash, a safe error, and a refusal code."""
     try:
         outcome_hash = _wait(
             lambda: ledger.log_outcome(
@@ -136,44 +146,12 @@ def _write_outcome(
             on_timeout=OUTCOME_TIMEOUT,
         )
     except ReceiptError as exc:
-        return None, str(exc)
+        return None, str(exc), exc.code
     except Exception:  # noqa: BLE001
-        return None, OUTCOME_ERROR
+        return None, OUTCOME_ERROR, None
     if not _hex64(outcome_hash):
-        return None, OUTCOME_ERROR
-    return str(outcome_hash), None
-
-
-def _write_outcome_retrying(
-    ledger: Ledger,
-    *,
-    decision_event_hash: str,
-    hashed: str,
-    success: bool,
-    label: str,
-    timeout: float,
-    attempts: int,
-    pause: float,
-) -> tuple[str | None, str | None]:
-    """Try the outcome write a few times. Pause between tries, not after the last one."""
-    tries = attempts if attempts > 0 else 1
-    last_error = OUTCOME_ERROR
-    for attempt in range(tries):
-        if attempt and pause > 0:
-            time.sleep(pause)
-        outcome_hash, outcome_error = _write_outcome(
-            ledger,
-            decision_event_hash=decision_event_hash,
-            hashed=hashed,
-            success=success,
-            label=label,
-            timeout=timeout,
-        )
-        if outcome_hash:
-            return outcome_hash, None
-        if outcome_error:
-            last_error = outcome_error
-    return None, last_error
+        return None, OUTCOME_ERROR, None
+    return str(outcome_hash), None, None
 
 
 def flush_pending(
@@ -181,51 +159,152 @@ def flush_pending(
     ledger: Ledger,
     *,
     timeout: float,
-    attempts: int = OUTCOME_ATTEMPTS,
-    pause: float = OUTCOME_RETRY_PAUSE_SECONDS,
+    now: datetime | None = None,
+    should_continue: Callable[[], bool] | None = None,
 ) -> None:
-    """Write saved outcomes. Remove a row only after Audifact accepts it.
+    """Send saved outcomes that are due. Remove a row when Audifact already has it.
 
-    This does not run a tool. A failed write leaves the row in the file.
+    This does not run a tool and does not write a new decision. One try per
+    due row. A refusal leaves the row and waits longer before that row is tried
+    again. ``OUTCOME_ALREADY_RECORDED`` removes the row.
     """
+    if should_continue is not None and not should_continue():
+        return
+    moment = as_utc(now)
     try:
-        entries = store.entries()
+        entries = store.due(moment)
     except PendingFileError:
-        print("audifact-runtime: could not read the pending outcome file.", file=sys.stderr)
+        print(
+            "audifact-runtime: could not read the pending outcome database.",
+            file=sys.stderr,
+        )
         return
     for entry in entries:
-        outcome_hash, outcome_error = _write_outcome_retrying(
+        if should_continue is not None and not should_continue():
+            return
+        outcome_hash, outcome_error, code = _write_outcome(
             ledger,
             decision_event_hash=entry.decision_event_hash,
             hashed=entry.result_sha256,
             success=entry.success,
             label=entry.tool_name,
             timeout=timeout,
-            attempts=attempts,
-            pause=pause,
         )
-        if not outcome_hash:
-            detail = outcome_error or OUTCOME_ERROR
-            print(
-                "audifact-runtime: pending outcome for decision "
-                f"{entry.decision_event_hash} was not accepted. {detail}",
-                file=sys.stderr,
-            )
+        if outcome_hash or _already_recorded(code, outcome_error):
+            try:
+                store.remove(entry.decision_event_hash)
+            except PendingFileError:
+                print(
+                    "audifact-runtime: the outcome for decision "
+                    f"{entry.decision_event_hash} is on the ledger, "
+                    "but the pending database could not be updated.",
+                    file=sys.stderr,
+                )
+                continue
+            if outcome_hash:
+                print(
+                    "audifact-runtime: wrote pending outcome "
+                    f"{outcome_hash} for decision {entry.decision_event_hash}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "audifact-runtime: pending outcome for decision "
+                    f"{entry.decision_event_hash} is already on the ledger.",
+                    file=sys.stderr,
+                )
             continue
+        new_count = entry.attempt_count + 1
+        next_attempt_at = format_utc(
+            moment + timedelta(seconds=backoff_seconds(new_count))
+        )
         try:
-            store.remove(entry.decision_event_hash)
+            store.defer(
+                entry.decision_event_hash,
+                next_attempt_at=next_attempt_at,
+                attempt_count=new_count,
+            )
         except PendingFileError:
             print(
-                "audifact-runtime: Audifact accepted the outcome for decision "
-                f"{entry.decision_event_hash}, but the pending file could not be updated.",
+                "audifact-runtime: could not save the pending outcome.",
                 file=sys.stderr,
             )
-            continue
+        detail = outcome_error or OUTCOME_ERROR
         print(
-            "audifact-runtime: wrote pending outcome "
-            f"{outcome_hash} for decision {entry.decision_event_hash}",
+            "audifact-runtime: pending outcome for decision "
+            f"{entry.decision_event_hash} was not accepted. {detail}",
             file=sys.stderr,
         )
+
+
+class PendingFlusher:
+    """Send saved outcomes on a timer. Pause does not wait for a send already in flight."""
+
+    def __init__(
+        self,
+        store: PendingStore,
+        ledger: Ledger,
+        *,
+        timeout: float,
+        interval: float = PENDING_FLUSH_INTERVAL_SECONDS,
+    ):
+        self._store = store
+        self._ledger = ledger
+        self._timeout = timeout
+        self._interval = interval
+        self._stop = threading.Event()
+        self._paused = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def paused(self) -> bool:
+        return self._paused.is_set()
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="audifact-pending-flush",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=2.0)
+        self._thread = None
+
+    def pause(self) -> None:
+        """Do not start another outcome write. Do not wait if one is already running."""
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+
+    def _can_continue(self) -> bool:
+        return not self._paused.is_set() and not self._stop.is_set()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if self._can_continue():
+                try:
+                    flush_pending(
+                        self._store,
+                        self._ledger,
+                        timeout=self._timeout,
+                        should_continue=self._can_continue,
+                    )
+                except Exception:  # noqa: BLE001
+                    print(
+                        "audifact-runtime: could not send pending outcomes.",
+                        file=sys.stderr,
+                    )
+            if self._stop.wait(self._interval):
+                return
 
 
 def _save_pending(
@@ -270,18 +349,15 @@ def _finish_outcome(
     label: str,
     timeout: float,
     request_id: Any,
-    attempts: int,
-    pause: float,
 ) -> tuple[str | None, str | None, bool]:
-    outcome_hash, outcome_error = _write_outcome_retrying(
+    """Try the outcome write once. On failure, save it and return."""
+    outcome_hash, outcome_error, _code = _write_outcome(
         ledger,
         decision_event_hash=decision_event_hash,
         hashed=hashed,
         success=success,
         label=label,
         timeout=timeout,
-        attempts=attempts,
-        pause=pause,
     )
     if outcome_hash is not None or pending is None:
         return outcome_hash, outcome_error, False
@@ -306,27 +382,47 @@ def gate_tool_call(
     timeout: float | None = None,
     pending: PendingStore | None = None,
     request_id: Any = None,
-    outcome_attempts: int = OUTCOME_ATTEMPTS,
-    outcome_pause: float = OUTCOME_RETRY_PAUSE_SECONDS,
+    flusher: PendingFlusher | None = None,
 ) -> GateResult:
     """Write a decision, run ``invoke`` only if Audifact returns an event hash, then write the outcome.
 
     ``timeout`` is how long to wait for the decision receipt, in seconds.
     A timeout, error, or rejection does not call ``invoke``.
 
-    Before this call, saved outcomes from earlier calls are sent to Audifact.
-    That flush does not run those tools again. If this call's outcome write
-    still fails after a few tries, it is saved and the tool result is returned.
+    The outcome write is one try. If it fails, the outcome is saved and the
+    tool result is returned without a retry and without a pause. A background
+    flush sends the saved outcome later. This call pauses that flush first so
+    an older outcome cannot delay this one, and it does not wait for a send
+    that has already started.
     """
-    wait = DEFAULT_TIMEOUT_SECONDS if timeout is None else float(timeout)
-    if pending is not None:
-        flush_pending(
-            pending,
-            ledger,
-            timeout=wait,
-            attempts=outcome_attempts,
-            pause=outcome_pause,
+    if flusher is not None:
+        flusher.pause()
+    try:
+        return _gate_tool_call(
+            tool_name,
+            arguments,
+            invoke,
+            ledger=ledger,
+            timeout=timeout,
+            pending=pending,
+            request_id=request_id,
         )
+    finally:
+        if flusher is not None:
+            flusher.resume()
+
+
+def _gate_tool_call(
+    tool_name: str,
+    arguments: Any,
+    invoke: Callable[[], Any],
+    *,
+    ledger: Ledger,
+    timeout: float | None,
+    pending: PendingStore | None,
+    request_id: Any,
+) -> GateResult:
+    wait = DEFAULT_TIMEOUT_SECONDS if timeout is None else float(timeout)
     label = short_label(str(tool_name))
 
     try:
@@ -371,8 +467,6 @@ def gate_tool_call(
             label=label,
             timeout=wait,
             request_id=request_id,
-            attempts=outcome_attempts,
-            pause=outcome_pause,
         )
         return GateResult(
             ran=True,
@@ -400,8 +494,6 @@ def gate_tool_call(
         label=label,
         timeout=wait,
         request_id=request_id,
-        attempts=outcome_attempts,
-        pause=outcome_pause,
     )
     return GateResult(
         ran=True,

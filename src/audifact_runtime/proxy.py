@@ -6,13 +6,7 @@ import json
 import sys
 from typing import Any, Protocol
 
-from audifact_runtime.gate import (
-    OUTCOME_ATTEMPTS,
-    OUTCOME_RETRY_PAUSE_SECONDS,
-    GateResult,
-    Ledger,
-    gate_tool_call,
-)
+from audifact_runtime.gate import GateResult, Ledger, PendingFlusher, gate_tool_call
 from audifact_runtime.pending import PendingStore
 
 
@@ -62,8 +56,7 @@ def proxy_one(
     *,
     timeout: float,
     pending: PendingStore | None = None,
-    outcome_attempts: int = OUTCOME_ATTEMPTS,
-    outcome_pause: float = OUTCOME_RETRY_PAUSE_SECONDS,
+    flusher: PendingFlusher | None = None,
 ) -> dict[str, Any] | None:
     """Forward one message. A tools/call runs only after a decision event hash."""
     if message.get("method") != "tools/call":
@@ -88,8 +81,7 @@ def proxy_one(
         timeout=timeout,
         pending=pending,
         request_id=message.get("id") if "id" in message else None,
-        outcome_attempts=outcome_attempts,
-        outcome_pause=outcome_pause,
+        flusher=flusher,
     )
     # A saved outcome is already in the runtime log. Do not add a second
     # message for the harness after this reply is returned.
@@ -105,8 +97,7 @@ def proxy_message(
     *,
     timeout: float,
     pending: PendingStore | None = None,
-    outcome_attempts: int = OUTCOME_ATTEMPTS,
-    outcome_pause: float = OUTCOME_RETRY_PAUSE_SECONDS,
+    flusher: PendingFlusher | None = None,
 ) -> Any:
     """Proxy one JSON-RPC message or a batch. Only tools/call is gated."""
     if isinstance(message, list):
@@ -120,8 +111,7 @@ def proxy_message(
                 ledger,
                 timeout=timeout,
                 pending=pending,
-                outcome_attempts=outcome_attempts,
-                outcome_pause=outcome_pause,
+                flusher=flusher,
             )
             if reply is not None:
                 replies.append(reply)
@@ -136,8 +126,7 @@ def proxy_message(
         ledger,
         timeout=timeout,
         pending=pending,
-        outcome_attempts=outcome_attempts,
-        outcome_pause=outcome_pause,
+        flusher=flusher,
     )
 
 
