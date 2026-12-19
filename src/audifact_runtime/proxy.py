@@ -6,7 +6,14 @@ import json
 import sys
 from typing import Any, Protocol
 
-from audifact_runtime.gate import GateResult, Ledger, gate_tool_call
+from audifact_runtime.gate import (
+    OUTCOME_ATTEMPTS,
+    OUTCOME_RETRY_PAUSE_SECONDS,
+    GateResult,
+    Ledger,
+    gate_tool_call,
+)
+from audifact_runtime.pending import PendingStore
 
 
 class Upstream(Protocol):
@@ -54,6 +61,9 @@ def proxy_one(
     ledger: Ledger,
     *,
     timeout: float,
+    pending: PendingStore | None = None,
+    outcome_attempts: int = OUTCOME_ATTEMPTS,
+    outcome_pause: float = OUTCOME_RETRY_PAUSE_SECONDS,
 ) -> dict[str, Any] | None:
     """Forward one message. A tools/call runs only after a decision event hash."""
     if message.get("method") != "tools/call":
@@ -76,8 +86,14 @@ def proxy_one(
         invoke,
         ledger=ledger,
         timeout=timeout,
+        pending=pending,
+        request_id=message.get("id") if "id" in message else None,
+        outcome_attempts=outcome_attempts,
+        outcome_pause=outcome_pause,
     )
-    if result.outcome_error:
+    # A saved outcome is already in the runtime log. Do not add a second
+    # message for the harness after this reply is returned.
+    if result.outcome_error and not result.outcome_pending:
         print(result.outcome_error, file=sys.stderr)
     return _reply_from_gate(message, result)
 
@@ -88,6 +104,9 @@ def proxy_message(
     ledger: Ledger,
     *,
     timeout: float,
+    pending: PendingStore | None = None,
+    outcome_attempts: int = OUTCOME_ATTEMPTS,
+    outcome_pause: float = OUTCOME_RETRY_PAUSE_SECONDS,
 ) -> Any:
     """Proxy one JSON-RPC message or a batch. Only tools/call is gated."""
     if isinstance(message, list):
@@ -95,7 +114,15 @@ def proxy_message(
         for item in message:
             if not isinstance(item, dict):
                 continue
-            reply = proxy_one(item, upstream, ledger, timeout=timeout)
+            reply = proxy_one(
+                item,
+                upstream,
+                ledger,
+                timeout=timeout,
+                pending=pending,
+                outcome_attempts=outcome_attempts,
+                outcome_pause=outcome_pause,
+            )
             if reply is not None:
                 replies.append(reply)
         if not replies:
@@ -103,7 +130,15 @@ def proxy_message(
         return replies
     if not isinstance(message, dict):
         return rpc_error(None, "The MCP message was not a JSON object. The tool was not run.")
-    return proxy_one(message, upstream, ledger, timeout=timeout)
+    return proxy_one(
+        message,
+        upstream,
+        ledger,
+        timeout=timeout,
+        pending=pending,
+        outcome_attempts=outcome_attempts,
+        outcome_pause=outcome_pause,
+    )
 
 
 def encode_reply(reply: Any) -> bytes:

@@ -40,6 +40,7 @@ def test_config_timeout_and_defaults():
     assert config.agent_name == "audifact-runtime"
     assert config.timeout == 10.0
     assert config.private_key_path is None
+    assert config.pending_path.endswith("/.local/state/audifact-runtime/pending.json")
 
     config = config_from_env(
         {
@@ -47,11 +48,13 @@ def test_config_timeout_and_defaults():
             "AUDIFACT_TIMEOUT": "2.5",
             "AUDIFACT_AGENT_NAME": "box",
             "AUDIFACT_BASE_URL": "https://example.test/root/",
+            "AUDIFACT_PENDING_PATH": "~/outcomes.json",
         }
     )
     assert config.timeout == 2.5
     assert config.agent_name == "box"
     assert config.base_url == "https://example.test/root"
+    assert config.pending_path.endswith("/outcomes.json")
 
     with pytest.raises(ReceiptError):
         config_from_env({"AUDIFACT_API_KEY": "abc", "AUDIFACT_TIMEOUT": "0"})

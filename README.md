@@ -37,8 +37,9 @@ Optional settings:
 | --- | --- | --- |
 | `AUDIFACT_BASE_URL` | `https://api.audifact.io` | Audifact API origin |
 | `AUDIFACT_AGENT_NAME` | `audifact-runtime` | Agent name on each receipt |
-| `AUDIFACT_TIMEOUT` | `10` | Seconds to wait for a decision or outcome receipt |
+| `AUDIFACT_TIMEOUT` | `10` | Seconds to wait for one decision or outcome receipt |
 | `AUDIFACT_PRIVATE_KEY_PATH` | unset | Use your own Ed25519 seed instead of managed signing |
+| `AUDIFACT_PENDING_PATH` | `~/.local/state/audifact-runtime/pending.json` | Outcomes Audifact has not accepted yet |
 
 `AUDIFACT_TIMEOUT` must be a number greater than zero.
 
@@ -137,7 +138,11 @@ If Audifact times out, returns an error, or rejects the decision, the tool is no
 
 If the receipt arrives after the timeout, the tool still does not run. A decision can exist for a call that did not run, and that decision may have no outcome.
 
-If the outcome write fails after the tool has already run, the caller still receives the tool response. The runtime prints one line on stderr. It does not turn that response into an error, because a harness retry would run the tool again. That call can have a decision and no outcome.
+If the outcome write fails after the tool has already run, the runtime tries that write 3 times, with a 0.25 second pause between tries. Each try waits up to `AUDIFACT_TIMEOUT`. The caller still receives the tool response. The runtime does not turn that response into an error, and it does not send a later message to the harness.
+
+If every try fails, the outcome is appended to the pending file. The file stores the decision `event_hash`, the result hash, and whether the tool succeeded. It also stores the tool name, the UTC time, and the MCP request id, as labels. It does not store arguments or the result body. The runtime log says the outcome is pending.
+
+On the next start, and before the next gated tool call, the runtime tries to write each pending outcome. The new event uses the saved decision `event_hash` as `decision_event_hash`. The tool is not run again. A row is removed only after Audifact accepts that outcome. A row that is still refused stays in the file. The request id and the time stay in the file until that row is removed. They are not fields on the outcome event. The harness is not asked to remember the pair. The pair is the decision and the later outcome on Audifact.
 
 The timeout covers the wait for Audifact. The wait for the tool server itself has no limit.
 

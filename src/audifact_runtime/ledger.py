@@ -22,6 +22,7 @@ from audifact import AudifactClient
 
 from audifact_runtime.errors import ReceiptError
 from audifact_runtime.gate import DECISION_ERROR, DECISION_MISSING
+from audifact_runtime.pending import default_pending_path
 
 MANAGED_DECISION_REJECTED = "Audifact rejected the decision ({code}). The tool was not run."
 
@@ -415,6 +416,7 @@ class RuntimeConfig:
     private_key_path: str | None
     timeout: float
     agent_name: str
+    pending_path: str | None = None
 
 
 def config_from_env(environ: dict[str, str] | None = None) -> RuntimeConfig:
@@ -441,12 +443,18 @@ def config_from_env(environ: dict[str, str] | None = None) -> RuntimeConfig:
             kind="error",
         )
     agent_name = (env.get("AUDIFACT_AGENT_NAME") or "audifact-runtime").strip() or "audifact-runtime"
+    pending_raw = (env.get("AUDIFACT_PENDING_PATH") or "").strip()
+    if pending_raw:
+        pending_path = str(Path(pending_raw).expanduser())
+    else:
+        pending_path = str(default_pending_path())
     return RuntimeConfig(
         api_key=api_key,
         base_url=base_url.rstrip("/"),
         private_key_path=key_path,
         timeout=timeout,
         agent_name=agent_name,
+        pending_path=pending_path,
     )
 
 

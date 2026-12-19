@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from audifact_runtime.errors import ReceiptError
+from audifact_runtime.gate import flush_pending
 from audifact_runtime.http_proxy import parse_listen, serve_http
 from audifact_runtime.ledger import config_from_env, open_ledger
+from audifact_runtime.pending import PendingStore, default_pending_path
 from audifact_runtime.stdio_proxy import serve_stdio
 
 
@@ -40,15 +43,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = config_from_env()
         ledger = open_ledger(config)
+        pending = PendingStore(Path(config.pending_path or default_pending_path()))
+        flush_pending(pending, ledger, timeout=config.timeout)
         if args.cmd == "stdio":
             command = _command_from_args(list(args.command))
             if not command:
                 print("usage: audifact-runtime stdio -- <command> [args]", file=sys.stderr)
                 return 2
-            serve_stdio(command, ledger, config.timeout, stdout=mcp_stdout)
+            serve_stdio(command, ledger, config.timeout, stdout=mcp_stdout, pending=pending)
             return 0
         host, port = parse_listen(args.listen)
-        httpd = serve_http(host, port, args.upstream, ledger, config.timeout)
+        httpd = serve_http(host, port, args.upstream, ledger, config.timeout, pending=pending)
         bound_host, bound_port = httpd.server_address[:2]
         print(
             f"audifact-runtime listening on http://{bound_host}:{bound_port}/",

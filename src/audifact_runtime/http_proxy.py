@@ -10,6 +10,7 @@ import requests
 
 from audifact_runtime.errors import ToolServerError
 from audifact_runtime.gate import Ledger
+from audifact_runtime.pending import PendingStore
 from audifact_runtime.proxy import contains_tools_call, encode_reply, proxy_message
 
 HOP_BY_HOP = {
@@ -143,7 +144,12 @@ def _raw_exchange(
     return resp.status_code, forwarded, payload
 
 
-def make_handler(upstream: str, ledger: Ledger, timeout: float) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    upstream: str,
+    ledger: Ledger,
+    timeout: float,
+    pending: PendingStore | None = None,
+) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -197,7 +203,13 @@ def make_handler(upstream: str, ledger: Ledger, timeout: float) -> type[BaseHTTP
                 return
             tool_upstream = HttpUpstream(upstream, self.headers)
             try:
-                reply = proxy_message(message, tool_upstream, ledger, timeout=timeout)
+                reply = proxy_message(
+                    message,
+                    tool_upstream,
+                    ledger,
+                    timeout=timeout,
+                    pending=pending,
+                )
             except ToolServerError:
                 self._send(
                     502,
@@ -228,8 +240,9 @@ def serve_http(
     upstream: str,
     ledger: Ledger,
     timeout: float,
+    pending: PendingStore | None = None,
 ) -> RuntimeHTTPServer:
-    handler = make_handler(upstream, ledger, timeout)
+    handler = make_handler(upstream, ledger, timeout, pending)
     return RuntimeHTTPServer((host, port), handler)
 
 

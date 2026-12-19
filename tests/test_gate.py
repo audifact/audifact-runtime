@@ -208,6 +208,8 @@ def test_outcome_write_failure_keeps_tool_result():
         lambda: {"temp": 18},
         ledger=ledger,
         timeout=2,
+        outcome_attempts=3,
+        outcome_pause=0,
     )
     assert result.ran is True
     assert result.tool_result == {"temp": 18}
