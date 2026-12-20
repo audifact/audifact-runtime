@@ -62,12 +62,12 @@ class _FrameBridge:
             return None
 
     def wait_child_or_answer(self) -> str:
-        """Block until the tool server sends a frame, or the harness sends an answer."""
+        """Block until the tool server sends a frame, or the harness sends one to forward."""
         with self._cond:
             while True:
                 if self._child or self._child_eof:
                     return "child"
-                if any(_is_harness_answer(item) for item in self._harness):
+                if any(_forward_during_call(item) for item in self._harness):
                     return "harness"
                 self._cond.wait()
 
@@ -84,13 +84,13 @@ class _FrameBridge:
             return _MISSING
 
     def take_answers(self) -> list[Any]:
-        """Pull harness responses and notifications. Leave requests queued."""
+        """Pull harness frames to write now. Leave another tools/call queued."""
         with self._cond:
             answers: list[Any] = []
             kept: deque[Any] = deque()
             while self._harness:
                 item = self._harness.popleft()
-                if _is_harness_answer(item):
+                if _forward_during_call(item):
                     answers.append(item)
                 else:
                     kept.append(item)
@@ -98,20 +98,16 @@ class _FrameBridge:
             return answers
 
 
-def _is_harness_answer(message: Any) -> bool:
-    """A JSON-RPC response or notification. A request stays for the main loop.
+def _forward_during_call(message: Any) -> bool:
+    """Write this harness frame to the tool server while a call is open.
 
-    A second tools/call is a request. It is gated after this call returns,
-    not written through while the current call is open.
+    A request or notification is passed straight through, and the tool
+    server's reply to that request is passed back. Another tools/call stays
+    queued. It is gated after this call returns. A batch stays queued.
     """
     if not isinstance(message, dict):
         return False
-    method = message.get("method") if "method" in message else None
-    if isinstance(method, str) and method.startswith("notifications/"):
-        return True
-    if "id" not in message:
-        return True
-    return method is None
+    return message.get("method") != "tools/call"
 
 
 def _read_frames(stream: BinaryIO, push: Callable[[Any], None]) -> None:
@@ -129,9 +125,10 @@ class StdioUpstream:
     """Write one JSON-RPC message to a child process and read until its reply.
 
     Server messages that arrive before that reply are written to the harness
-    immediately. While that wait is open, harness responses and notifications
-    are written to the tool server. A request from the harness, including
-    another tools/call, stays queued until this reply is done.
+    immediately. While that wait is open, a harness request, response, or
+    notification is written to the tool server, and the tool server's reply
+    to that request is written back. Another tools/call stays queued until
+    this reply is done, and it is gated after that.
     """
 
     def __init__(

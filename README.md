@@ -69,7 +69,7 @@ A typical MCP client config:
 }
 ```
 
-Frames are MCP `Content-Length` messages on stdin and stdout. The tool server's own stderr is left attached to this process. While a `tools/call` is waiting, a harness response or notification is passed to the tool server, so a question the server asks in the middle of that call can be answered before the tool reply.
+Frames are MCP `Content-Length` messages on stdin and stdout. The tool server's own stderr is left attached to this process. While a `tools/call` is waiting, a harness request, response, or notification is passed to the tool server, and the tool server's reply to that request is passed back. Another `tools/call` waits and is gated after the current call returns. A question the server asks in the middle of that call can be answered before the tool reply.
 
 ### Remote server (streamable HTTP)
 
@@ -83,7 +83,7 @@ The listen path is not appended. Every request is forwarded to the `--upstream` 
 
 Headers from the harness, including a tool-server `X-API-Key` or `Mcp-Session-Id`, are forwarded to the upstream server. The Audifact API key stays on the Audifact request only.
 
-A gated `tools/call` whose upstream body is one JSON-RPC object is returned as JSON. A server-sent event stream that contains only that object is returned as JSON too. Data lines of one server-sent event are joined with newlines and read when the event ends. A JSON array is read one object at a time. An array item that is not an object is logged and ignored. An event that cannot be read, or that is not an object or a list, is logged and skipped. The log does not include the event body. When the stream also contains a server request or a notification, each of those events is forwarded to the harness as it arrives, as chunked server-sent events. The harness answer is passed back to the tool server while the call is still waiting. The outcome uses the tool reply whose id matches the call, not a later event in the stream. Other requests are returned with the upstream status and body.
+A gated `tools/call` whose upstream body is one JSON-RPC object is returned as JSON. A server-sent event stream that contains only that object is returned as JSON too. Data lines of one server-sent event are joined with newlines and read when the event ends. A JSON array is read one object at a time. An array item that is not an object is logged and ignored. An event that cannot be read, or that is not an object or a list, is logged and skipped. The log does not include the event body. When the stream also contains a server request or a notification before the tool reply, each of those events is forwarded to the harness as it arrives, as chunked server-sent events. The harness answer is passed back to the tool server while the call is still waiting. Once the tool reply whose id matches the call has arrived, the runtime stops reading that stream, records the outcome, and does not wait for the upstream stream to close. When a batch is returned as server-sent events, the other replies in that batch are sent on the same stream. A batch answered as JSON is still one JSON array. A message in the batch that is not `tools/call` uses the stream object whose id matches it and which has no method. A later notification on that stream is forwarded and is not used as that reply. A notification adds no reply of its own. Other requests are returned with the upstream status and body.
 
 ## What is stored
 
@@ -169,7 +169,7 @@ Whoever controls the machine can bypass this proxy. They can point the harness a
 
 Hashes are useful only when that second record exists. Audifact stores the digest, not the arguments or the result.
 
-This version does not gate tools a harness runs itself, and it does not ship framework adapters or a TypeScript client. A server request in the middle of a `tools/call` is relayed to the harness, and the harness answer is passed back to the tool server while that call waits. That request is not recorded as a tool result.
+This version does not gate tools a harness runs itself, and it does not ship framework adapters or a TypeScript client. A server request in the middle of a `tools/call` is relayed to the harness, and the harness answer is passed back to the tool server while that call waits. That server request is not recorded as a tool result. A harness request during that call is passed to the tool server, and the tool server's reply is passed back. Another `tools/call` stays queued until the current call returns.
 
 ## Tests
 

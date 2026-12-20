@@ -148,16 +148,22 @@ class _SseResponse:
         self.started = False
         self.delivered = False
         self._finished = False
+        # Strong references. An id() can be reused after the event is freed.
+        self._sent_events: list[dict[str, Any]] = []
 
     def send(self, event: dict[str, Any], *, result: bool = False) -> None:
         if self._finished:
             return
         if not self.started:
             self._start()
+        self._sent_events.append(event)
         if result:
             self.delivered = True
         data = b"data: " + encode_reply(event) + b"\n\n"
         self._chunk(data)
+
+    def was_sent(self, event: dict[str, Any]) -> bool:
+        return any(event is item for item in self._sent_events)
 
     def finish(self) -> None:
         if not self.started or self._finished:
@@ -230,64 +236,80 @@ class HttpUpstream:
                 self.session_id = session_id
                 if self._sink is not None:
                     self._sink.session_id = session_id
-            streamed = (
-                self._sink is not None
-                and "text/event-stream" in resp.headers.get("Content-Type", "")
-                and "id" in message
-                and "method" in message
-            )
-            if streamed:
+            ctype = resp.headers.get("Content-Type", "")
+            is_sse = "text/event-stream" in ctype
+            if is_sse and message.get("method") == "tools/call" and "id" in message:
                 return self._exchange_sse(resp, message["id"])
+            if is_sse and message.get("method") != "tools/call":
+                return self._read_sse_reply(resp, message)
             return _parse_rpc(resp)
         finally:
             resp.close()
 
     def _exchange_sse(self, resp: requests.Response, wanted: Any) -> dict[str, Any]:
-        """Forward server requests and notifications as they arrive.
+        """Forward server requests and notifications until the tool reply.
 
         The tool reply is the first event whose id matches this call and
-        which has no method. A stream that is only that reply is not
-        forwarded here. The caller returns it as JSON.
+        which has no method. Reading stops at that reply. The caller closes
+        the upstream response, so a stream that stays open does not hold the
+        call. A stream that is only that reply is not forwarded here. The
+        caller returns it as JSON.
         """
-        pending: list[dict[str, Any]] = []
+        try:
+            for event in _iter_sse_dicts(resp):
+                is_reply = event.get("id") == wanted and "method" not in event
+                if is_reply:
+                    if self._sink is not None and self._sink.started:
+                        self._sink.send(event, result=True)
+                    return event
+                if self._sink is not None:
+                    self._sink.send(event)
+        except requests.RequestException:
+            raise ToolServerError("The tool server rejected the call.") from None
+        if self._sink is not None and self._sink.started:
+            raise ToolServerError("The tool server closed.")
+        raise ToolServerError("The tool server returned a response that is not JSON.")
+
+    def _read_sse_reply(
+        self,
+        resp: requests.Response,
+        message: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Read a message that is not the gated tools/call.
+
+        Uses the shared SSE parser. A message with an id returns the object
+        whose id matches and which has no method. A later notification is
+        forwarded, not returned in its place. A message with no id returns
+        no reply. Server requests and notifications are forwarded. If an id
+        was set and no matching reply arrives, the read fails.
+        """
+        has_id = "id" in message
+        wanted = message.get("id") if has_id else None
         matched: dict[str, Any] | None = None
         try:
             for event in _iter_sse_dicts(resp):
                 is_reply = (
-                    matched is None
+                    has_id
+                    and matched is None
                     and event.get("id") == wanted
                     and "method" not in event
                 )
                 if is_reply:
                     matched = event
-                    if self._sink is not None and self._sink.started:
-                        self._sink.send(event, result=True)
-                    else:
-                        pending.append(event)
                     continue
-                pending.append(event)
-                self._flush_sse(pending, matched)
-                pending.clear()
+                if isinstance(event.get("method"), str) and self._sink is not None:
+                    self._sink.send(event)
         except requests.RequestException:
-            if matched is None:
-                raise ToolServerError("The tool server rejected the call.") from None
-        if matched is None:
-            if self._sink is not None and self._sink.started:
-                raise ToolServerError("The tool server closed.")
+            if matched is not None:
+                return matched
             raise ToolServerError(
                 "The tool server returned a response that is not JSON."
-            )
+            ) from None
+        if not has_id:
+            return None
+        if matched is None:
+            raise ToolServerError("The tool server returned a response that is not JSON.")
         return matched
-
-    def _flush_sse(
-        self,
-        pending: list[dict[str, Any]],
-        matched: dict[str, Any] | None,
-    ) -> None:
-        if self._sink is None:
-            return
-        for event in pending:
-            self._sink.send(event, result=event is matched)
 
 
 class RuntimeHTTPServer(ThreadingHTTPServer):
@@ -419,8 +441,15 @@ def make_handler(
                 )
                 return
             if sse.started:
-                if reply is not None and not sse.delivered:
-                    sse.send(reply, result=True)
+                if isinstance(reply, list):
+                    pending_replies: list[Any] = reply
+                elif isinstance(reply, dict):
+                    pending_replies = [reply]
+                else:
+                    pending_replies = []
+                for item in pending_replies:
+                    if isinstance(item, dict) and not sse.was_sent(item):
+                        sse.send(item)
                 sse.finish()
                 return
             if reply is None:
