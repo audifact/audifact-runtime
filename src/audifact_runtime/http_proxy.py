@@ -13,6 +13,7 @@ import requests
 
 from audifact_runtime.errors import ToolServerError
 from audifact_runtime.gate import Ledger, PendingFlusher
+from audifact_runtime.local import LocalStore
 from audifact_runtime.pending import PendingStore
 from audifact_runtime.proxy import contains_tools_call, encode_reply, proxy_message
 
@@ -353,6 +354,8 @@ def make_handler(
     timeout: float,
     pending: PendingStore | None = None,
     flusher: PendingFlusher | None = None,
+    local: LocalStore | None = None,
+    agent_name: str = "audifact-runtime",
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -415,6 +418,8 @@ def make_handler(
                     timeout=timeout,
                     pending=pending,
                     flusher=flusher,
+                    local=local,
+                    agent_name=agent_name,
                 )
             except ToolServerError:
                 if sse.started:
@@ -474,8 +479,18 @@ def serve_http(
     timeout: float,
     pending: PendingStore | None = None,
     flusher: PendingFlusher | None = None,
+    local: LocalStore | None = None,
+    agent_name: str = "audifact-runtime",
 ) -> RuntimeHTTPServer:
-    handler = make_handler(upstream, ledger, timeout, pending, flusher)
+    handler = make_handler(
+        upstream,
+        ledger,
+        timeout,
+        pending,
+        flusher,
+        local,
+        agent_name,
+    )
     return RuntimeHTTPServer((host, port), handler)
 
 

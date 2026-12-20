@@ -13,6 +13,7 @@ from typing import Any, BinaryIO, Callable
 from audifact_runtime.errors import ReceiptError, ToolServerError
 from audifact_runtime.framing import read_message, write_message
 from audifact_runtime.gate import Ledger, PendingFlusher
+from audifact_runtime.local import LocalStore
 from audifact_runtime.pending import PendingStore
 from audifact_runtime.proxy import proxy_message, rpc_error
 
@@ -228,6 +229,8 @@ def serve_stdio(
     env: dict[str, str] | None = None,
     pending: PendingStore | None = None,
     flusher: PendingFlusher | None = None,
+    local: LocalStore | None = None,
+    agent_name: str = "audifact-runtime",
 ) -> None:
     """Proxy MCP frames from ``stdin`` to a child server. Gate only tools/call.
 
@@ -300,6 +303,8 @@ def serve_stdio(
                     timeout=timeout,
                     pending=pending,
                     flusher=flusher,
+                    local=local,
+                    agent_name=agent_name,
                 )
             except ToolServerError:
                 print("The tool server closed.", file=sys.stderr)

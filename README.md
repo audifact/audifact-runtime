@@ -40,6 +40,7 @@ Optional settings:
 | `AUDIFACT_TIMEOUT` | `10` | Seconds to wait for one decision or outcome receipt |
 | `AUDIFACT_PRIVATE_KEY_PATH` | unset | Use your own Ed25519 seed instead of managed signing |
 | `AUDIFACT_PENDING_PATH` | `~/.local/state/audifact-runtime/pending.sqlite` | Outcomes Audifact has not accepted yet |
+| `AUDIFACT_LOCAL_PATH` | `~/.local/state/audifact-runtime/local.sqlite` | Local second record of gated calls |
 
 `AUDIFACT_TIMEOUT` must be a number greater than zero.
 
@@ -163,11 +164,29 @@ Agent registration uses the SDK `POST /agents` call, which sends the public key 
 
 Use the same signing mode for a decision and its outcome. Managed and client-signed events are different keys. This process uses one mode for both, chosen at startup.
 
+## Local second record
+
+Each gated `tools/call` that receives a decision receipt is also saved in `~/.local/state/audifact-runtime/local.sqlite`. `AUDIFACT_LOCAL_PATH` sets a different file path. This file is separate from `pending.sqlite`. Pending rows are removed after Audifact accepts the outcome. The local row stays.
+
+The directory is owner-only (mode 0700). The database file is owner read and write only (mode 0600), and so are SQLite's `-wal`, `-shm`, and `-journal` files when they exist. The runtime does not change the mode of a shared directory such as `/tmp` or the home directory itself.
+
+A row stores the decision event hash, the outcome event hash when there is one, whether that outcome is still waiting to be sent, the agent name, the tool name, the canonical bytes that were hashed, `tool_call_sha256`, and `result_sha256`. Decision bytes are the canonical JSON of the arguments and the tool name. Outcome bytes are the canonical JSON of the tool server's JSON-RPC response, or `{"error_type": "..."}` when the tool raised or the result was not JSON. None of that content is sent to Audifact.
+
+If the local save fails, the tool still runs. The log says `audifact-runtime: the local record is missing.` The gating rule does not change.
+
+```bash
+audifact-runtime compare
+```
+
+Compare reads that file. It does not start the proxy, and it does not send pending outcomes. For each row it recomputes both hashes from the saved bytes and checks them against the hashes stored in that row. It then asks Audifact, once for each local decision hash and once for each local outcome hash, whether the hash computed from those bytes matches the ledger. The request is the org API key, the agent public key, the event hash, the field (`tool_call_sha256` or `result_sha256`), and that hash. The server answers true or false and does not return the stored field. A true means the local hash matches the ledger. A false means it does not match, or the event is not there for this agent.
+
+Compare prints a line when local content no longer matches its stored hash, when an outcome is still waiting to be sent, when an outcome is linked to a different decision, when the ledger answers false, or when the check does not answer. It exits nonzero if any of those is true, and if the local file is not there. It does not upload the local contents. It does not list this agent's other ledger events.
+
 ## Limit
 
-Whoever controls the machine can bypass this proxy. They can point the harness at the real server, or change the process so it calls the tool without waiting. A bypass shows up when a reviewer has a second record of the call. The reviewer compares that record with the ledger and can see a missing receipt, or a hash that does not match the call.
+Whoever controls the machine can bypass this proxy. They can point the harness at the real server, or change the process so it calls the tool without waiting. This version keeps a second record of each gated call in the local file above. `audifact-runtime compare` checks that record against itself and against the ledger. A bypass that left no local row is visible only when that event hash is already known from somewhere else.
 
-Hashes are useful only when that second record exists. Audifact stores the digest, not the arguments or the result.
+Audifact stores the digest, not the arguments or the result. The local file stores the canonical bytes that were hashed. Those bytes stay on this machine.
 
 This version does not gate tools a harness runs itself, and it does not ship framework adapters or a TypeScript client. A server request in the middle of a `tools/call` is relayed to the harness, and the harness answer is passed back to the tool server while that call waits. That server request is not recorded as a tool result. A harness request during that call is passed to the tool server, and the tool server's reply is passed back. A harness batch with no `tools/call` is passed through as one JSON line. A batch that contains a `tools/call` stays queued until the current call returns. Another `tools/call` stays queued until the current call returns.
 

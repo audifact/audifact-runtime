@@ -24,6 +24,7 @@ from audifact import AudifactClient
 
 from audifact_runtime.errors import ReceiptError
 from audifact_runtime.gate import DECISION_ERROR, DECISION_MISSING
+from audifact_runtime.local import default_local_path
 from audifact_runtime.pending import default_pending_path
 
 MANAGED_DECISION_REJECTED = "Audifact rejected the decision ({code}). The tool was not run."
@@ -139,6 +140,46 @@ def _tool_error_code(result: dict[str, Any]) -> str:
     return "REJECTED"
 
 
+def _agent_public_key_from_mcp(envelope: Any) -> str | None:
+    """The public key Audifact already returns. Not a private key."""
+    if not isinstance(envelope, dict):
+        return None
+    found = _public_key_from_mapping(envelope.get("result"))
+    if found:
+        return found
+    return _public_key_from_mapping(envelope)
+
+
+def _public_key_from_mapping(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    direct = payload.get("agent_public_key")
+    if isinstance(direct, str) and direct:
+        return direct
+    structured = payload.get("structuredContent")
+    if isinstance(structured, dict):
+        key = structured.get("agent_public_key")
+        if isinstance(key, str) and key:
+            return key
+    content = payload.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            if not isinstance(text, str):
+                continue
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                key = parsed.get("agent_public_key")
+                if isinstance(key, str) and key:
+                    return key
+    return None
+
+
 def _event_hash_from_mcp(envelope: Any) -> str:
     if not isinstance(envelope, dict):
         raise ReceiptError(DECISION_MISSING, kind="rejected")
@@ -229,6 +270,11 @@ class ManagedLedger:
         self._api_key = api_key
         self._url = base_url.rstrip("/") + "/mcp"
         self._agent_name = agent_name
+        self._public_key: str | None = None
+
+    @property
+    def public_key(self) -> str | None:
+        return self._public_key
 
     def _call(self, name: str, arguments: dict[str, Any], timeout: float) -> str:
         envelope = {
@@ -271,6 +317,9 @@ class ManagedLedger:
             parsed = response.json()
         except ValueError:
             raise ReceiptError(DECISION_ERROR, kind="error") from None
+        public_key = _agent_public_key_from_mcp(parsed)
+        if public_key:
+            self._public_key = public_key
         return _event_hash_from_mcp(parsed)
 
     def log_decision(
@@ -504,6 +553,7 @@ class RuntimeConfig:
     timeout: float
     agent_name: str
     pending_path: str | None = None
+    local_path: str | None = None
 
 
 def config_from_env(environ: dict[str, str] | None = None) -> RuntimeConfig:
@@ -535,6 +585,11 @@ def config_from_env(environ: dict[str, str] | None = None) -> RuntimeConfig:
         pending_path = str(Path(pending_raw).expanduser())
     else:
         pending_path = str(default_pending_path())
+    local_raw = (env.get("AUDIFACT_LOCAL_PATH") or "").strip()
+    if local_raw:
+        local_path = str(Path(local_raw).expanduser())
+    else:
+        local_path = str(default_local_path())
     return RuntimeConfig(
         api_key=api_key,
         base_url=base_url.rstrip("/"),
@@ -542,6 +597,7 @@ def config_from_env(environ: dict[str, str] | None = None) -> RuntimeConfig:
         timeout=timeout,
         agent_name=agent_name,
         pending_path=pending_path,
+        local_path=local_path,
     )
 
 

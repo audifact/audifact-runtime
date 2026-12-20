@@ -6,12 +6,48 @@ import argparse
 import sys
 from pathlib import Path
 
+from audifact_runtime.check import AudifactHashCheck
+from audifact_runtime.compare import compare_records
 from audifact_runtime.errors import ReceiptError
 from audifact_runtime.gate import PendingFlusher
 from audifact_runtime.http_proxy import parse_listen, serve_http
 from audifact_runtime.ledger import config_from_env, open_ledger
+from audifact_runtime.local import (
+    LocalFileError,
+    LocalStore,
+    default_local_path,
+    missing_record_log,
+)
 from audifact_runtime.pending import PendingStore, default_pending_path
 from audifact_runtime.stdio_proxy import serve_stdio
+
+
+def _compare() -> int:
+    """Check local rows. Do not upload their contents."""
+    try:
+        config = config_from_env()
+        path = Path(config.local_path or default_local_path())
+        if not path.is_file():
+            print(missing_record_log(), file=sys.stderr)
+            return 1
+        local = LocalStore(path)
+        try:
+            records = local.records()
+        except LocalFileError:
+            print(missing_record_log(), file=sys.stderr)
+            return 1
+        checker = AudifactHashCheck(
+            api_key=config.api_key,
+            base_url=config.base_url,
+            timeout=config.timeout,
+        )
+        problems = compare_records(records, checker)
+    except ReceiptError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    for line in problems:
+        print(line)
+    return 1 if problems else 0
 
 
 def _command_from_args(command: list[str]) -> list[str]:
@@ -34,7 +70,14 @@ def main(argv: list[str] | None = None) -> int:
     http.add_argument("--listen", default="127.0.0.1:8765", help="Address to listen on.")
     http.add_argument("--upstream", required=True, help="URL of the real MCP server.")
 
+    sub.add_parser(
+        "compare",
+        help="Check the local record against itself and the ledger.",
+    )
+
     args = parser.parse_args(argv)
+    if args.cmd == "compare":
+        return _compare()
     mcp_stdout = None
     if args.cmd == "stdio":
         mcp_stdout = sys.stdout.buffer
@@ -45,7 +88,8 @@ def main(argv: list[str] | None = None) -> int:
         config = config_from_env()
         ledger = open_ledger(config)
         pending = PendingStore(Path(config.pending_path or default_pending_path()))
-        flusher = PendingFlusher(pending, ledger, timeout=config.timeout)
+        local = LocalStore(Path(config.local_path or default_local_path()))
+        flusher = PendingFlusher(pending, ledger, timeout=config.timeout, local=local)
         if args.cmd == "stdio":
             command = _command_from_args(list(args.command))
             if not command:
@@ -59,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
                 stdout=mcp_stdout,
                 pending=pending,
                 flusher=flusher,
+                local=local,
+                agent_name=config.agent_name,
             )
             return 0
         flusher.start()
@@ -71,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
             config.timeout,
             pending=pending,
             flusher=flusher,
+            local=local,
+            agent_name=config.agent_name,
         )
         bound_host, bound_port = httpd.server_address[:2]
         print(

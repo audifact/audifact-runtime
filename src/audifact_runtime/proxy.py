@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from audifact_runtime.errors import ToolServerError
 from audifact_runtime.gate import GateResult, Ledger, PendingFlusher, gate_tool_call
+from audifact_runtime.local import LocalStore
 from audifact_runtime.pending import PendingStore
 
 
@@ -67,6 +68,8 @@ def proxy_one(
     timeout: float,
     pending: PendingStore | None = None,
     flusher: PendingFlusher | None = None,
+    local: LocalStore | None = None,
+    agent_name: str = "audifact-runtime",
 ) -> dict[str, Any] | None:
     """Forward one message. A tools/call runs only after a decision event hash."""
     if message.get("method") == "tools/call" and message.get("id") is None:
@@ -96,6 +99,8 @@ def proxy_one(
         pending=pending,
         request_id=message.get("id") if "id" in message else None,
         flusher=flusher,
+        local=local,
+        agent_name=agent_name,
     )
     # A saved outcome is already in the runtime log. Do not add a second
     # message for the harness after this reply is returned.
@@ -112,6 +117,8 @@ def proxy_message(
     timeout: float,
     pending: PendingStore | None = None,
     flusher: PendingFlusher | None = None,
+    local: LocalStore | None = None,
+    agent_name: str = "audifact-runtime",
 ) -> Any:
     """Proxy one JSON-RPC message or a batch. Only tools/call is gated."""
     if isinstance(message, list):
@@ -127,6 +134,8 @@ def proxy_message(
                     timeout=timeout,
                     pending=pending,
                     flusher=flusher,
+                    local=local,
+                    agent_name=agent_name,
                 )
             except ToolServerError as exc:
                 # One item's failed read must not drop the tool reply.
@@ -147,6 +156,8 @@ def proxy_message(
         timeout=timeout,
         pending=pending,
         flusher=flusher,
+        local=local,
+        agent_name=agent_name,
     )
 
 

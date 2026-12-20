@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Protocol
 
 from audifact_runtime.errors import ReceiptError
-from audifact_runtime.hashing import result_sha256, short_label, tool_call_sha256
+from audifact_runtime.hashing import canonical_json_bytes, result_sha256, short_label, tool_call_sha256
+from audifact_runtime.local import LocalFileError, LocalStore, missing_record_log
 from audifact_runtime.pending import (
     PendingFileError,
     PendingOutcome,
@@ -161,6 +162,7 @@ def flush_pending(
     timeout: float,
     now: datetime | None = None,
     should_continue: Callable[[], bool] | None = None,
+    local: LocalStore | None = None,
 ) -> None:
     """Send saved outcomes that are due. Remove a row when Audifact already has it.
 
@@ -191,6 +193,12 @@ def flush_pending(
             timeout=timeout,
         )
         if outcome_hash or _already_recorded(code, outcome_error):
+            if local is not None:
+                try:
+                    local.mark_outcome_accepted(entry.decision_event_hash, outcome_hash)
+                except LocalFileError:
+                    print(missing_record_log(), file=sys.stderr)
+                    continue
             try:
                 store.remove(entry.decision_event_hash)
             except PendingFileError:
@@ -247,11 +255,13 @@ class PendingFlusher:
         *,
         timeout: float,
         interval: float = PENDING_FLUSH_INTERVAL_SECONDS,
+        local: LocalStore | None = None,
     ):
         self._store = store
         self._ledger = ledger
         self._timeout = timeout
         self._interval = interval
+        self._local = local
         self._stop = threading.Event()
         self._pause_lock = threading.Lock()
         self._active = 0
@@ -306,6 +316,7 @@ class PendingFlusher:
                         self._ledger,
                         timeout=self._timeout,
                         should_continue=self._can_continue,
+                        local=self._local,
                     )
                 except Exception:  # noqa: BLE001
                     print(
@@ -392,6 +403,8 @@ def gate_tool_call(
     pending: PendingStore | None = None,
     request_id: Any = None,
     flusher: PendingFlusher | None = None,
+    local: LocalStore | None = None,
+    agent_name: str = "audifact-runtime",
 ) -> GateResult:
     """Write a decision, run ``invoke`` only if Audifact returns an event hash, then write the outcome.
 
@@ -416,6 +429,8 @@ def gate_tool_call(
             timeout=timeout,
             pending=pending,
             request_id=request_id,
+            local=local,
+            agent_name=agent_name,
         )
     finally:
         if flusher is not None:
@@ -431,6 +446,8 @@ def _gate_tool_call(
     timeout: float | None,
     pending: PendingStore | None,
     request_id: Any,
+    local: LocalStore | None,
+    agent_name: str,
 ) -> GateResult:
     wait = DEFAULT_TIMEOUT_SECONDS if timeout is None else float(timeout)
     label = short_label(str(tool_name))
@@ -460,14 +477,27 @@ def _gate_tool_call(
         return GateResult(ran=False, blocked=True, error=DECISION_MISSING)
 
     decision_hash = str(decision_hash)
+    decision_payload = {"arguments": arguments, "tool": str(tool_name)}
+    decision_bytes = canonical_json_bytes(decision_payload)
+    _remember_decision(
+        local,
+        decision_event_hash=decision_hash,
+        agent_name=agent_name,
+        agent_public_key=_agent_public_key(ledger),
+        tool_name=str(tool_name),
+        decision_bytes=decision_bytes,
+        tool_call_sha256=digest,
+    )
 
     try:
         tool_result = invoke()
     except Exception as exc:  # noqa: BLE001
         try:
-            hashed = result_sha256({"error_type": type(exc).__name__})
+            outcome_payload = {"error_type": type(exc).__name__}
+            hashed = result_sha256(outcome_payload)
         except TypeError:
-            hashed = result_sha256({"error_type": "Exception"})
+            outcome_payload = {"error_type": "Exception"}
+            hashed = result_sha256(outcome_payload)
         outcome_hash, outcome_error, outcome_pending = _finish_outcome(
             ledger,
             pending=pending,
@@ -477,6 +507,19 @@ def _gate_tool_call(
             label=label,
             timeout=wait,
             request_id=request_id,
+        )
+        _remember_outcome(
+            local,
+            decision_event_hash=decision_hash,
+            agent_name=agent_name,
+            agent_public_key=_agent_public_key(ledger),
+            tool_name=str(tool_name),
+            decision_bytes=decision_bytes,
+            tool_call_sha256=digest,
+            outcome_payload=outcome_payload,
+            result_sha256=hashed,
+            outcome_event_hash=outcome_hash,
+            outcome_pending=outcome_pending,
         )
         return GateResult(
             ran=True,
@@ -490,10 +533,12 @@ def _gate_tool_call(
 
     success = _tool_succeeded(tool_result)
     try:
-        hashed = result_sha256(tool_result)
+        outcome_payload = tool_result
+        hashed = result_sha256(outcome_payload)
     except TypeError:
         success = False
-        hashed = result_sha256({"error_type": "result_not_json"})
+        outcome_payload = {"error_type": "result_not_json"}
+        hashed = result_sha256(outcome_payload)
 
     outcome_hash, outcome_error, outcome_pending = _finish_outcome(
         ledger,
@@ -505,6 +550,19 @@ def _gate_tool_call(
         timeout=wait,
         request_id=request_id,
     )
+    _remember_outcome(
+        local,
+        decision_event_hash=decision_hash,
+        agent_name=agent_name,
+        agent_public_key=_agent_public_key(ledger),
+        tool_name=str(tool_name),
+        decision_bytes=decision_bytes,
+        tool_call_sha256=digest,
+        outcome_payload=outcome_payload,
+        result_sha256=hashed,
+        outcome_event_hash=outcome_hash,
+        outcome_pending=outcome_pending,
+    )
     return GateResult(
         ran=True,
         blocked=False,
@@ -514,3 +572,35 @@ def _gate_tool_call(
         outcome_error=outcome_error,
         outcome_pending=outcome_pending,
     )
+
+
+def _agent_public_key(ledger: Ledger) -> str | None:
+    value = getattr(ledger, "public_key", None)
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _remember_decision(local: LocalStore | None, **fields: Any) -> None:
+    if local is None:
+        return
+    try:
+        local.remember_decision(**fields)
+    except LocalFileError:
+        print(missing_record_log(), file=sys.stderr)
+
+
+def _remember_outcome(
+    local: LocalStore | None,
+    *,
+    outcome_payload: Any,
+    **fields: Any,
+) -> None:
+    if local is None:
+        return
+    try:
+        fields["outcome_bytes"] = canonical_json_bytes(outcome_payload)
+        fields["linked_decision_event_hash"] = fields["decision_event_hash"]
+        local.remember_outcome(**fields)
+    except (LocalFileError, TypeError):
+        print(missing_record_log(), file=sys.stderr)
