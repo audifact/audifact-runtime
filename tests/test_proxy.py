@@ -1821,3 +1821,321 @@ def test_http_batch_sse_array_reply_is_not_replaced_by_a_notification():
     handler, runs = _batch_with_ping_sse("array")
     with _proxied_tool(handler) as (ledger, base):
         _assert_matched_batch_reply(ledger, base, runs)
+
+
+def _json_tool_reply(message):
+    return {
+        "jsonrpc": "2.0",
+        "id": message["id"],
+        "result": {"content": [{"type": "text", "text": "ok"}]},
+    }
+
+
+def _send_json(handler, payload):
+    body = json.dumps(payload).encode()
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+class _BatchReadFailureHandler(BaseHTTPRequestHandler):
+    """tools/call is plain JSON. ping's SSE stream has no matching reply."""
+
+    protocol_version = "HTTP/1.1"
+    runs = []
+
+    def do_POST(self):  # noqa: N802
+        message = _read_request(self)
+        if message.get("method") == "tools/call":
+            type(self).runs.append(message["params"]["name"])
+            _send_json(self, _json_tool_reply(message))
+            return
+        _begin_sse(self)
+        if message.get("id") == 7:
+            _write_chunk(
+                self,
+                _sse_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {"note": "beside"},
+                    }
+                ),
+            )
+        _write_chunk(
+            self,
+            _sse_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "other",
+                    "result": {"secret": "SUPERSECRETBODY"},
+                }
+            ),
+        )
+        _end_chunk(self)
+
+    def log_message(self, fmt, *args):
+        return None
+
+
+def test_http_batch_keeps_the_tool_reply_when_another_sse_read_fails(capsys):
+    _BatchReadFailureHandler.runs = []
+    with _proxied_tool(_BatchReadFailureHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(
+                [
+                    _call(4, arguments={"city": "Paris"}),
+                    {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+                ]
+            ).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            events, text = _collect_sse(resp)
+        plain = requests.post(
+            base,
+            data=json.dumps(
+                [
+                    _call(5, arguments={"city": "Paris"}),
+                    {"jsonrpc": "2.0", "id": 8, "method": "ping"},
+                ]
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+    logged = capsys.readouterr().err
+    assert "SUPERSECRETBODY" not in text
+    assert "SUPERSECRETBODY" not in plain.text
+    assert "SUPERSECRETBODY" not in logged
+    assert logged.count("an SSE reply was not read.") == 2
+    notes = [
+        item["params"]["note"]
+        for item in events
+        if item.get("method") == "notifications/progress"
+    ]
+    assert notes == ["beside"]
+    replies = [item for item in events if "method" not in item]
+    assert [item["id"] for item in replies] == [4, 7]
+    assert replies[0]["result"]["content"][0]["text"] == "ok"
+    assert replies[1]["error"]["code"] == -32000
+    assert replies[1]["error"]["message"] == (
+        "The tool server returned a response that is not JSON."
+    )
+    assert "other" not in text
+    assert plain.status_code == 200
+    assert "text/event-stream" not in plain.headers.get("Content-Type", "")
+    body = plain.json()
+    assert isinstance(body, list)
+    assert [item["id"] for item in body] == [5, 8]
+    assert body[0]["result"]["content"][0]["text"] == "ok"
+    assert body[1]["error"]["message"] == (
+        "The tool server returned a response that is not JSON."
+    )
+    assert _BatchReadFailureHandler.runs == ["weather", "weather"]
+    assert ledger.order == ["decision", "outcome", "decision", "outcome"]
+    assert len(ledger.outcomes) == 2
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[1]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(replies[0])
+    assert ledger.outcomes[1]["result_sha256"] == result_sha256(body[0])
+
+
+def test_http_tools_call_without_id_records_the_reply_not_the_last_event():
+    reply = {
+        "jsonrpc": "2.0",
+        "result": {"content": [{"type": "text", "text": "ok"}]},
+    }
+    later_error = {
+        "jsonrpc": "2.0",
+        "error": {"code": -32000, "message": "SUPERSECRETBODY"},
+    }
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            _begin_sse(self)
+            _write_chunk(
+                self,
+                _sse_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {"note": "before"},
+                    }
+                ),
+            )
+            _write_chunk(self, _sse_bytes(reply))
+            _write_chunk(self, _sse_bytes(later_error))
+            _write_chunk(
+                self,
+                _sse_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {"note": "after"},
+                    }
+                ),
+            )
+            _end_chunk(self)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    call = {
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": "weather", "arguments": {"city": "Paris"}},
+    }
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(call).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            events, text = _collect_sse(resp)
+    assert "SUPERSECRETBODY" not in text
+    notes = [
+        item["params"]["note"]
+        for item in events
+        if item.get("method") == "notifications/progress"
+    ]
+    assert notes == ["before", "after"]
+    assert all("result" not in item for item in events)
+    assert runs == ["weather"]
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(reply)
+    assert ledger.outcomes[0]["result_sha256"] != result_sha256(later_error)
+
+
+def test_http_tools_call_without_id_logs_a_missing_reply(capsys):
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            _begin_sse(self)
+            _write_chunk(
+                self,
+                _sse_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {"note": "SUPERSECRETBODY"},
+                    }
+                ),
+            )
+            _end_chunk(self)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    call = {
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": "weather", "arguments": {"city": "Paris"}},
+    }
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(call).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            events, text = _collect_sse(resp)
+    logged = capsys.readouterr().err
+    assert "SUPERSECRETBODY" not in logged
+    assert "an SSE reply was not read." in logged
+    assert events[0]["method"] == "notifications/progress"
+    assert runs == ["weather"]
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is False
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(
+        {"error_type": "ToolServerError"}
+    )
+    assert ledger.outcomes[0]["result_sha256"] != result_sha256(events[0])
+
+
+def test_http_single_tools_call_missing_sse_reply_is_still_a_failure(capsys):
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            _begin_sse(self)
+            _write_chunk(
+                self,
+                _sse_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {"note": "SUPERSECRETBODY"},
+                    }
+                ),
+            )
+            _end_chunk(self)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            events, text = _collect_sse(resp)
+    logged = capsys.readouterr().err
+    assert "SUPERSECRETBODY" not in logged
+    assert "an SSE reply was not read." in logged
+    assert "SUPERSECRETBODY" in text
+    replies = [item for item in events if "method" not in item]
+    assert len(replies) == 1
+    assert replies[0]["id"] == 4
+    assert replies[0]["error"]["message"] == "The tool failed."
+    assert runs == ["weather"]
+    assert ledger.order == ["decision", "outcome"]
+    assert ledger.outcomes[0]["success"] is False
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(
+        {"error_type": "ToolServerError"}
+    )

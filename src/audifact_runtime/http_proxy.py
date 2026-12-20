@@ -45,6 +45,12 @@ def _header_map(source: Any) -> dict[str, str]:
 
 _SSE_SKIPPED = "audifact-runtime: an SSE event was skipped."
 _SSE_IGNORED = "audifact-runtime: an SSE array item was ignored."
+_SSE_UNREAD = "audifact-runtime: an SSE reply was not read."
+
+
+def _log_unread_sse() -> None:
+    """A stream ended without a reply. The event body is not logged."""
+    print(_SSE_UNREAD, file=sys.stderr)
 
 
 def _data_field(line: str) -> str:
@@ -112,23 +118,11 @@ def _response_lines(resp: requests.Response) -> Iterator[str]:
         yield line
 
 
-def _last_sse_json(text: str) -> dict[str, Any]:
-    found: dict[str, Any] | None = None
-    for item in _iter_sse_objects(text.splitlines()):
-        found = item
-    if found is None:
-        raise ToolServerError("The tool server returned a response that is not JSON.")
-    return found
-
-
 def _parse_rpc(resp: requests.Response) -> dict[str, Any]:
-    ctype = resp.headers.get("Content-Type", "")
+    """Read a plain JSON object. An SSE body is not read here."""
     try:
-        if "text/event-stream" in ctype:
-            parsed: Any = _last_sse_json(resp.text)
-        else:
-            parsed = resp.json()
-    except (ValueError, ToolServerError):
+        parsed = resp.json()
+    except ValueError:
         raise ToolServerError("The tool server returned a response that is not JSON.") from None
     if not isinstance(parsed, dict):
         raise ToolServerError("The tool server returned a response that was not a JSON object.")
@@ -238,9 +232,11 @@ class HttpUpstream:
                     self._sink.session_id = session_id
             ctype = resp.headers.get("Content-Type", "")
             is_sse = "text/event-stream" in ctype
-            if is_sse and message.get("method") == "tools/call" and "id" in message:
-                return self._exchange_sse(resp, message["id"])
-            if is_sse and message.get("method") != "tools/call":
+            if is_sse and message.get("method") == "tools/call":
+                if "id" in message:
+                    return self._exchange_sse(resp, message["id"])
+                return self._read_sse_tool_reply(resp)
+            if is_sse:
                 return self._read_sse_reply(resp, message)
             return _parse_rpc(resp)
         finally:
@@ -266,6 +262,7 @@ class HttpUpstream:
                     self._sink.send(event)
         except requests.RequestException:
             raise ToolServerError("The tool server rejected the call.") from None
+        _log_unread_sse()
         if self._sink is not None and self._sink.started:
             raise ToolServerError("The tool server closed.")
         raise ToolServerError("The tool server returned a response that is not JSON.")
@@ -281,7 +278,8 @@ class HttpUpstream:
         whose id matches and which has no method. A later notification is
         forwarded, not returned in its place. A message with no id returns
         no reply. Server requests and notifications are forwarded. If an id
-        was set and no matching reply arrives, the read fails.
+        was set and no matching reply arrives, the read fails and is logged.
+        The event body is not logged.
         """
         has_id = "id" in message
         wanted = message.get("id") if has_id else None
@@ -308,6 +306,33 @@ class HttpUpstream:
         if not has_id:
             return None
         if matched is None:
+            _log_unread_sse()
+            raise ToolServerError("The tool server returned a response that is not JSON.")
+        return matched
+
+    def _read_sse_tool_reply(self, resp: requests.Response) -> dict[str, Any]:
+        """SSE answer to a tools/call that has no id.
+
+        The reply is the first object with no method. A later notification
+        or error is not used in its place. Server requests and notifications
+        are forwarded. If no reply object arrives, the read fails.
+        """
+        matched: dict[str, Any] | None = None
+        try:
+            for event in _iter_sse_dicts(resp):
+                if matched is None and "method" not in event:
+                    matched = event
+                    continue
+                if isinstance(event.get("method"), str) and self._sink is not None:
+                    self._sink.send(event)
+        except requests.RequestException:
+            if matched is not None:
+                return matched
+            raise ToolServerError(
+                "The tool server returned a response that is not JSON."
+            ) from None
+        if matched is None:
+            _log_unread_sse()
             raise ToolServerError("The tool server returned a response that is not JSON.")
         return matched
 

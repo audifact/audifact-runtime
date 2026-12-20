@@ -6,6 +6,7 @@ import json
 import sys
 from typing import Any, Protocol
 
+from audifact_runtime.errors import ToolServerError
 from audifact_runtime.gate import GateResult, Ledger, PendingFlusher, gate_tool_call
 from audifact_runtime.pending import PendingStore
 
@@ -105,14 +106,20 @@ def proxy_message(
         for item in message:
             if not isinstance(item, dict):
                 continue
-            reply = proxy_one(
-                item,
-                upstream,
-                ledger,
-                timeout=timeout,
-                pending=pending,
-                flusher=flusher,
-            )
+            try:
+                reply = proxy_one(
+                    item,
+                    upstream,
+                    ledger,
+                    timeout=timeout,
+                    pending=pending,
+                    flusher=flusher,
+                )
+            except ToolServerError as exc:
+                # One item's failed read must not drop the tool reply.
+                if "id" not in item:
+                    continue
+                reply = rpc_error(item.get("id"), str(exc))
             if reply is not None:
                 replies.append(reply)
         if not replies:
