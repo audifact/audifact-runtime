@@ -50,6 +50,15 @@ def _reply_from_gate(message: dict[str, Any], result: GateResult) -> dict[str, A
     return rpc_error(req_id, result.error or "The tool call failed.")
 
 
+def _ignored_tools_call(message: dict[str, Any]) -> str:
+    """Log text for a tools/call that has no id. Arguments are not included."""
+    params = message.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    if isinstance(name, str) and name != "":
+        return f'audifact-runtime: tools/call "{name}" with no id was ignored.'
+    return "audifact-runtime: a tools/call with no id was ignored."
+
+
 def proxy_one(
     message: dict[str, Any],
     upstream: Upstream,
@@ -60,12 +69,9 @@ def proxy_one(
     flusher: PendingFlusher | None = None,
 ) -> dict[str, Any] | None:
     """Forward one message. A tools/call runs only after a decision event hash."""
-    if message.get("method") == "tools/call" and "id" not in message:
+    if message.get("method") == "tools/call" and message.get("id") is None:
         # A notification gets no reply. Do not send it or record it.
-        print(
-            "audifact-runtime: a tools/call with no id was ignored.",
-            file=sys.stderr,
-        )
+        print(_ignored_tools_call(message), file=sys.stderr)
         return None
     if message.get("method") != "tools/call":
         return upstream.exchange(message)

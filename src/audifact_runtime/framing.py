@@ -6,20 +6,25 @@ import json
 import sys
 from typing import Any, BinaryIO
 
-_STDIO_SKIPPED = "audifact-runtime: a stdio line was skipped."
+_STDIO_SKIPPED = (
+    "audifact-runtime: a stdio line that was not a JSON message was skipped."
+)
 
 
 def read_message(stream: BinaryIO) -> dict[str, Any] | list[Any] | None:
     """Read one JSON object or array. Blank lines are skipped.
 
-    A line that is not JSON, or that is not an object or an array, is
-    logged without the line and is not returned. None means the stream ended.
+    One leading UTF-8 BOM is removed. A line that is not JSON, or that is
+    not an object or an array, is logged without the line and is not
+    returned. None means the stream ended.
     """
     while True:
         line = stream.readline()
         if line == b"":
             return None
         text = line.decode("utf-8", "replace").rstrip("\r\n")
+        if text.startswith("\ufeff"):
+            text = text[1:]
         if text == "":
             continue
         try:

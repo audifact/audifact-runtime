@@ -239,8 +239,76 @@ def test_framing_roundtrip(capsys):
     skipped = io.BytesIO(raw)
     assert read_message(skipped) == message
     logged = capsys.readouterr().err
-    assert logged.count("a stdio line was skipped.") == 2
+    assert logged.count(
+        "a stdio line that was not a JSON message was skipped."
+    ) == 2
     assert "SUPERSECRETLIN" not in logged
+
+
+def test_framing_strips_a_leading_bom(capsys):
+    message = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    payload = json.dumps(message).encode("utf-8")
+    bom = "\ufeff".encode("utf-8")
+    buf = io.BytesIO()
+    write_message(buf, message)
+    assert not buf.getvalue().startswith(bom)
+    first = io.BytesIO(bom + payload + b"\n")
+    assert read_message(first) == message
+    only_bom = io.BytesIO(bom + b"\n" + payload + b"\n")
+    assert read_message(only_bom) == message
+    logged = capsys.readouterr().err
+    assert "a stdio line that was not a JSON message was skipped." not in logged
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"jsonrpc": "2.0", "method": "tools/call"},
+        {"jsonrpc": "2.0", "method": "tools/call", "params": {}},
+        {"jsonrpc": "2.0", "method": "tools/call", "params": []},
+        {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": ""}},
+        {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": 3, "arguments": {"password": "SUPERSECRETARG"}},
+        },
+    ],
+)
+def test_ignored_tools_call_without_a_name_keeps_the_plain_log(message, capsys):
+    upstream = FakeUpstream()
+    ledger = FakeLedger()
+    reply = proxy_message(message, upstream, ledger, timeout=2)
+    logged = capsys.readouterr().err
+    assert reply is None
+    assert upstream.messages == []
+    assert ledger.decisions == []
+    assert ledger.outcomes == []
+    assert "a tools/call with no id was ignored." in logged
+    assert 'tools/call "' not in logged
+    assert "SUPERSECRETARG" not in logged
+
+
+def test_tools_call_with_id_zero_is_gated():
+    ledger = FakeLedger()
+    upstream = FakeUpstream(ledger=ledger)
+    arguments = {"city": "Paris", "password": "SUPERSECRETARG"}
+    reply = proxy_message(_call(0, arguments=arguments), upstream, ledger, timeout=2)
+    assert upstream.messages[0]["id"] == 0
+    assert upstream.messages[0]["method"] == "tools/call"
+    assert reply["id"] == 0
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.decisions) == 1
+    assert ledger.outcomes[0]["success"] is True
+    assert "SUPERSECRETARG" not in json.dumps(ledger.decisions)
+
+
+def test_non_tool_with_null_id_is_still_forwarded():
+    upstream = FakeUpstream()
+    message = {"jsonrpc": "2.0", "id": None, "method": "ping"}
+    reply = proxy_message(message, upstream, FakeLedger(), timeout=2)
+    assert upstream.messages == [message]
+    assert reply["id"] is None
+    assert reply["result"]["method"] == "ping"
 
 
 def test_stdio_proxy_gates_and_forwards(tmp_path):
@@ -1683,7 +1751,7 @@ def test_stdio_newline_message_is_one_json_line(tmp_path, capsys):
     assert len(raw) == 1
     assert "Content-Length" not in raw[0]
     assert json.loads(raw[0])["method"] == "initialize"
-    assert "a stdio line was skipped." in logged
+    assert "a stdio line that was not a JSON message was skipped." in logged
     assert "SUPERSECRETLIN" not in logged
 
 
@@ -1766,7 +1834,33 @@ def test_stdio_tools_call_without_id_is_not_sent(tmp_path, capsys):
     assert [json.loads(item).get("method") for item in _raw_lines(log)] == ["initialize"]
     assert ledger.decisions == []
     assert ledger.outcomes == []
-    assert "a tools/call with no id was ignored." in logged
+    assert 'tools/call "weather" with no id was ignored.' in logged
+    assert "SUPERSECRETARG" not in logged
+
+
+def test_stdio_tools_call_with_null_id_is_not_sent(tmp_path, capsys):
+    with _stdio_session(LINE_SERVER_SCRIPT, tmp_path) as (ledger, log, writer, reader):
+        writer.write(
+            b'{"jsonrpc":"2.0","id":null,"method":"tools/call","params":'
+            b'{"name":"weather","arguments":{"password":"SUPERSECRETARG"}}}\n'
+        )
+        writer.write(
+            b'[{"jsonrpc":"2.0","id":null,"method":"tools/call","params":'
+            b'{"name":"later","arguments":{"password":"SUPERSECRETARG"}}},'
+            b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}]\n'
+        )
+        writer.flush()
+        line = _read_line(reader)
+    logged = capsys.readouterr().err
+    reply = json.loads(line)
+    assert isinstance(reply, list)
+    assert [item["id"] for item in reply] == [1]
+    assert reply[0]["result"]["method"] == "initialize"
+    assert [json.loads(item).get("method") for item in _raw_lines(log)] == ["initialize"]
+    assert ledger.decisions == []
+    assert ledger.outcomes == []
+    assert 'tools/call "weather" with no id was ignored.' in logged
+    assert 'tools/call "later" with no id was ignored.' in logged
     assert "SUPERSECRETARG" not in logged
 
 
@@ -2244,7 +2338,64 @@ def test_http_tools_call_without_id_is_not_sent(capsys):
     assert len(ledger.outcomes) == 1
     assert ledger.outcomes[0]["success"] is True
     assert ledger.outcomes[0]["result_sha256"] == result_sha256(body[0])
-    assert logged.count("a tools/call with no id was ignored.") == 2
+    assert logged.count('tools/call "secret" with no id was ignored.') == 2
+    assert "SUPERSECRETARG" not in logged
+
+
+def test_http_tools_call_with_null_id_is_not_sent(capsys):
+    seen = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            seen.append(message.get("id"))
+            _send_json(self, _json_tool_reply(message))
+
+        def log_message(self, fmt, *args):
+            return None
+
+    null_id = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "method": "tools/call",
+        "params": {"name": "secret", "arguments": {"password": "SUPERSECRETARG"}},
+    }
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        solo = requests.post(
+            base,
+            data=json.dumps(null_id).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+        batched = requests.post(
+            base,
+            data=json.dumps([_call(4, arguments={"city": "Paris"}), null_id]).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+        zero = requests.post(
+            base,
+            data=json.dumps(_call(0, arguments={"city": "Paris"})).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+    logged = capsys.readouterr().err
+    assert solo.status_code == 202
+    assert solo.content == b""
+    assert batched.status_code == 200
+    body = batched.json()
+    assert [item["id"] for item in body] == [4]
+    assert zero.status_code == 200
+    assert zero.json()["id"] == 0
+    assert seen == [4, 0]
+    assert ledger.order == ["decision", "outcome", "decision", "outcome"]
+    assert len(ledger.decisions) == 2
+    assert len(ledger.outcomes) == 2
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[1]["success"] is True
+    assert logged.count('tools/call "secret" with no id was ignored.') == 2
     assert "SUPERSECRETARG" not in logged
 
 
