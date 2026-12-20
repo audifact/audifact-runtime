@@ -60,6 +60,13 @@ def proxy_one(
     flusher: PendingFlusher | None = None,
 ) -> dict[str, Any] | None:
     """Forward one message. A tools/call runs only after a decision event hash."""
+    if message.get("method") == "tools/call" and "id" not in message:
+        # A notification gets no reply. Do not send it or record it.
+        print(
+            "audifact-runtime: a tools/call with no id was ignored.",
+            file=sys.stderr,
+        )
+        return None
     if message.get("method") != "tools/call":
         return upstream.exchange(message)
 

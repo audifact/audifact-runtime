@@ -62,7 +62,10 @@ class _FrameBridge:
             return None
 
     def wait_child_or_answer(self) -> str:
-        """Block until the tool server sends a frame, or the harness sends one to forward."""
+        """Block until the tool server sends a frame, or the harness sends one to forward.
+
+        A batch with no tools/call is a harness message to forward.
+        """
         with self._cond:
             while True:
                 if self._child or self._child_eof:
@@ -84,7 +87,7 @@ class _FrameBridge:
             return _MISSING
 
     def take_answers(self) -> list[Any]:
-        """Pull harness frames to write now. Leave another tools/call queued."""
+        """Pull harness frames to write now. Leave a tools/call queued."""
         with self._cond:
             answers: list[Any] = []
             kept: deque[Any] = deque()
@@ -101,13 +104,19 @@ class _FrameBridge:
 def _forward_during_call(message: Any) -> bool:
     """Write this harness frame to the tool server while a call is open.
 
-    A request or notification is passed straight through, and the tool
-    server's reply to that request is passed back. Another tools/call stays
-    queued. It is gated after this call returns. A batch stays queued.
+    A request or notification is passed straight through. A batch is passed
+    through when none of its items is tools/call, as one message. Another
+    tools/call, or a batch that contains one, stays queued until this call
+    returns.
     """
-    if not isinstance(message, dict):
-        return False
-    return message.get("method") != "tools/call"
+    if isinstance(message, dict):
+        return message.get("method") != "tools/call"
+    if isinstance(message, list):
+        return not any(
+            isinstance(item, dict) and item.get("method") == "tools/call"
+            for item in message
+        )
+    return False
 
 
 def _read_frames(stream: BinaryIO, push: Callable[[Any], None]) -> None:
@@ -127,8 +136,10 @@ class StdioUpstream:
     Server messages that arrive before that reply are written to the harness
     immediately. While that wait is open, a harness request, response, or
     notification is written to the tool server, and the tool server's reply
-    to that request is written back. Another tools/call stays queued until
-    this reply is done, and it is gated after that.
+    to that request is written back. A batch with no tools/call is written
+    as one JSON array. Another tools/call, or a batch that contains one,
+    stays queued until this reply is done, and each tools/call in it is
+    gated after that.
     """
 
     def __init__(

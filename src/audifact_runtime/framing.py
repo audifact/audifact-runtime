@@ -1,48 +1,41 @@
-"""MCP stdio frames: Content-Length headers, then one JSON body."""
+"""MCP stdio frames: one JSON-RPC message per line."""
 
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any, BinaryIO
+
+_STDIO_SKIPPED = "audifact-runtime: a stdio line was skipped."
 
 
 def read_message(stream: BinaryIO) -> dict[str, Any] | list[Any] | None:
-    headers: dict[str, str] = {}
+    """Read one JSON object or array. Blank lines are skipped.
+
+    A line that is not JSON, or that is not an object or an array, is
+    logged without the line and is not returned. None means the stream ended.
+    """
     while True:
         line = stream.readline()
         if line == b"":
             return None
-        if line in (b"\r\n", b"\n"):
-            break
-        if b":" not in line:
+        text = line.decode("utf-8", "replace").rstrip("\r\n")
+        if text == "":
             continue
-        key, value = line.split(b":", 1)
-        headers[key.decode("ascii", "replace").strip().lower()] = value.decode(
-            "ascii", "replace"
-        ).strip()
-    length_text = headers.get("content-length")
-    if length_text is None:
-        return None
-    try:
-        length = int(length_text)
-    except ValueError:
-        return None
-    if length < 0:
-        return None
-    body = stream.read(length)
-    if len(body) != length:
-        return None
-    try:
-        parsed = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(parsed, (dict, list)):
-        return None
-    return parsed
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            print(_STDIO_SKIPPED, file=sys.stderr)
+            continue
+        if not isinstance(parsed, (dict, list)):
+            print(_STDIO_SKIPPED, file=sys.stderr)
+            continue
+        return parsed
 
 
 def write_message(stream: BinaryIO, message: dict[str, Any] | list[Any]) -> None:
+    """Write one JSON object or array as a single line."""
     body = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    stream.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
     stream.write(body)
+    stream.write(b"\n")
     stream.flush()

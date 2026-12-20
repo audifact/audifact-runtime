@@ -232,10 +232,8 @@ class HttpUpstream:
                     self._sink.session_id = session_id
             ctype = resp.headers.get("Content-Type", "")
             is_sse = "text/event-stream" in ctype
-            if is_sse and message.get("method") == "tools/call":
-                if "id" in message:
-                    return self._exchange_sse(resp, message["id"])
-                return self._read_sse_tool_reply(resp)
+            if is_sse and message.get("method") == "tools/call" and "id" in message:
+                return self._exchange_sse(resp, message["id"])
             if is_sse:
                 return self._read_sse_reply(resp, message)
             return _parse_rpc(resp)
@@ -305,32 +303,6 @@ class HttpUpstream:
             ) from None
         if not has_id:
             return None
-        if matched is None:
-            _log_unread_sse()
-            raise ToolServerError("The tool server returned a response that is not JSON.")
-        return matched
-
-    def _read_sse_tool_reply(self, resp: requests.Response) -> dict[str, Any]:
-        """SSE answer to a tools/call that has no id.
-
-        The reply is the first object with no method. A later notification
-        or error is not used in its place. Server requests and notifications
-        are forwarded. If no reply object arrives, the read fails.
-        """
-        matched: dict[str, Any] | None = None
-        try:
-            for event in _iter_sse_dicts(resp):
-                if matched is None and "method" not in event:
-                    matched = event
-                    continue
-                if isinstance(event.get("method"), str) and self._sink is not None:
-                    self._sink.send(event)
-        except requests.RequestException:
-            if matched is not None:
-                return matched
-            raise ToolServerError(
-                "The tool server returned a response that is not JSON."
-            ) from None
         if matched is None:
             _log_unread_sse()
             raise ToolServerError("The tool server returned a response that is not JSON.")

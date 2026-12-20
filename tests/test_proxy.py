@@ -216,18 +216,31 @@ def test_missing_tool_name_does_not_run():
     assert ledger.decisions == []
 
 
-def test_framing_roundtrip():
+def test_framing_roundtrip(capsys):
     buf = io.BytesIO()
     message = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"q": "cafe"}}
     write_message(buf, message)
+    written = buf.getvalue()
+    assert written.endswith(b"\n")
+    assert written.count(b"\n") == 1
+    assert b"Content-Length" not in written
     buf.seek(0)
     assert read_message(buf) == message
 
     buf = io.BytesIO()
     batch = [message, {"jsonrpc": "2.0", "method": "notifications/initialized"}]
     write_message(buf, batch)
+    assert buf.getvalue().count(b"\n") == 1
     buf.seek(0)
     assert read_message(buf) == batch
+
+    raw = b"\nSUPERSECRETLIN\n1\n" + json.dumps(message).encode("utf-8") + b"\n"
+    assert b"Content-Length" not in raw
+    skipped = io.BytesIO(raw)
+    assert read_message(skipped) == message
+    logged = capsys.readouterr().err
+    assert logged.count("a stdio line was skipped.") == 2
+    assert "SUPERSECRETLIN" not in logged
 
 
 def test_stdio_proxy_gates_and_forwards(tmp_path):
@@ -1523,6 +1536,240 @@ def test_stdio_second_tools_call_waits_until_the_first_returns(tmp_path):
     assert ledger.outcomes[1]["result_sha256"] == result_sha256(second)
 
 
+def _read_line(stream):
+    found = []
+
+    def target():
+        found.append(stream.readline())
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(3)
+    if thread.is_alive():
+        raise AssertionError("timed out waiting for a stdio line")
+    return found[0]
+
+
+LINE_SERVER_SCRIPT = r"""
+import json
+import os
+import sys
+
+log_path = os.environ["CALL_LOG"]
+
+
+def log(line):
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def read_line():
+    line = sys.stdin.buffer.readline()
+    if line == b"":
+        return None
+    text = line.decode("utf-8").rstrip("\r\n")
+    log("raw:" + text)
+    return json.loads(text)
+
+
+def write_line(message):
+    sys.stdout.buffer.write(
+        json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
+    )
+    sys.stdout.buffer.flush()
+
+
+while True:
+    msg = read_line()
+    if msg is None:
+        break
+    if isinstance(msg, list):
+        names = [
+            item.get("method")
+            for item in msg
+            if isinstance(item, dict)
+        ]
+        log("batch:" + ",".join(str(name) for name in names))
+        continue
+    if not isinstance(msg, dict):
+        log("not-object")
+        continue
+    if msg.get("method") == "tools/call" and msg.get("id") == 4:
+        log("call:4")
+        write_line({"jsonrpc": "2.0", "id": "roots-1", "method": "roots/list"})
+        while True:
+            incoming = read_line()
+            if incoming is None:
+                log("closed")
+                break
+            if isinstance(incoming, list):
+                names = [
+                    item.get("method")
+                    for item in incoming
+                    if isinstance(item, dict)
+                ]
+                log("batch:" + ",".join(str(name) for name in names))
+                continue
+            if (
+                isinstance(incoming, dict)
+                and incoming.get("id") == "roots-1"
+                and "method" not in incoming
+            ):
+                log("answer:roots-1")
+                break
+            method = incoming.get("method") if isinstance(incoming, dict) else "other"
+            log("early:" + str(method))
+        write_line(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "result": {"content": [{"type": "text", "text": "ok"}]},
+            }
+        )
+        continue
+    if msg.get("method") == "ping":
+        log("ping:" + str(msg.get("id")))
+        write_line({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"pong": True}})
+        continue
+    if msg.get("method") == "tools/call":
+        log("call:" + str(msg.get("id")))
+        write_line(
+            {
+                "jsonrpc": "2.0",
+                "id": msg.get("id"),
+                "result": {"content": [{"type": "text", "text": "second"}]},
+            }
+        )
+        continue
+    if "id" in msg:
+        log("method:" + str(msg.get("method")))
+        write_line(
+            {"jsonrpc": "2.0", "id": msg["id"], "result": {"method": msg.get("method")}}
+        )
+"""
+
+
+def _events(log):
+    return [
+        line
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("raw:")
+    ]
+
+
+def _raw_lines(log):
+    return [
+        line.removeprefix("raw:")
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("raw:")
+    ]
+
+
+def test_stdio_newline_message_is_one_json_line(tmp_path, capsys):
+    with _stdio_session(LINE_SERVER_SCRIPT, tmp_path) as (_ledger, log, writer, reader):
+        writer.write(b"\n")
+        writer.write(b"SUPERSECRETLIN\n")
+        writer.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+        writer.flush()
+        line = _read_line(reader)
+    logged = capsys.readouterr().err
+    assert line.endswith(b"\n")
+    assert b"\n" not in line[:-1]
+    assert not line.lower().startswith(b"content-length")
+    reply = json.loads(line)
+    assert reply["id"] == 1
+    assert reply["result"]["method"] == "initialize"
+    raw = _raw_lines(log)
+    assert len(raw) == 1
+    assert "Content-Length" not in raw[0]
+    assert json.loads(raw[0])["method"] == "initialize"
+    assert "a stdio line was skipped." in logged
+    assert "SUPERSECRETLIN" not in logged
+
+
+def test_stdio_batch_without_tools_call_is_forwarded_during_the_call(tmp_path):
+    batch = [
+        {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    ]
+    with _stdio_session(LINE_SERVER_SCRIPT, tmp_path) as (ledger, log, writer, reader):
+        write_message(writer, _call(4, arguments={"city": "Paris"}))
+        question = _read_frame(reader)
+        assert question["method"] == "roots/list"
+        write_message(writer, batch)
+        write_message(
+            writer,
+            {"jsonrpc": "2.0", "id": "roots-1", "result": {"roots": []}},
+        )
+        tool = _read_frame(reader)
+    assert tool["id"] == 4
+    assert tool["result"]["content"][0]["text"] == "ok"
+    assert _events(log) == ["call:4", "batch:ping,notifications/initialized", "answer:roots-1"]
+    raw_batch = [line for line in _raw_lines(log) if line.startswith("[")]
+    assert len(raw_batch) == 1
+    assert "Content-Length" not in raw_batch[0]
+    assert "\n" not in raw_batch[0]
+    assert json.loads(raw_batch[0]) == batch
+    assert ledger.order == ["decision", "outcome"]
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(tool)
+
+
+def test_stdio_batch_with_tools_call_stays_queued_until_the_call_returns(tmp_path):
+    with _stdio_session(LINE_SERVER_SCRIPT, tmp_path) as (ledger, log, writer, reader):
+        write_message(writer, _call(4, arguments={"city": "Paris"}))
+        question = _read_frame(reader)
+        assert question["method"] == "roots/list"
+        write_message(
+            writer,
+            [
+                {"jsonrpc": "2.0", "id": 9, "method": "ping"},
+                _call(8, name="later", arguments={"city": "Lyon"}),
+            ],
+        )
+        write_message(
+            writer,
+            {"jsonrpc": "2.0", "id": "roots-1", "result": {"roots": []}},
+        )
+        first = _read_frame(reader)
+        batched = _read_frame(reader)
+    assert first["id"] == 4
+    assert first["result"]["content"][0]["text"] == "ok"
+    assert isinstance(batched, list)
+    assert [item["id"] for item in batched] == [9, 8]
+    assert batched[0]["result"]["pong"] is True
+    assert batched[1]["result"]["content"][0]["text"] == "second"
+    assert _events(log) == ["call:4", "answer:roots-1", "ping:9", "call:8"]
+    assert all(not line.startswith("[") for line in _raw_lines(log))
+    assert ledger.order == ["decision", "outcome", "decision", "outcome"]
+    assert len(ledger.decisions) == 2
+    assert len(ledger.outcomes) == 2
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[1]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(first)
+    assert ledger.outcomes[1]["result_sha256"] == result_sha256(batched[1])
+
+
+def test_stdio_tools_call_without_id_is_not_sent(tmp_path, capsys):
+    with _stdio_session(LINE_SERVER_SCRIPT, tmp_path) as (ledger, log, writer, reader):
+        writer.write(
+            b'{"jsonrpc":"2.0","method":"tools/call","params":'
+            b'{"name":"weather","arguments":{"password":"SUPERSECRETARG"}}}\n'
+        )
+        writer.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+        writer.flush()
+        line = _read_line(reader)
+    logged = capsys.readouterr().err
+    reply = json.loads(line)
+    assert reply["id"] == 1
+    assert reply["result"]["method"] == "initialize"
+    assert [json.loads(item).get("method") for item in _raw_lines(log)] == ["initialize"]
+    assert ledger.decisions == []
+    assert ledger.outcomes == []
+    assert "a tools/call with no id was ignored." in logged
+    assert "SUPERSECRETARG" not in logged
+
+
 def test_http_sse_returns_when_the_tool_reply_arrives_and_records_the_outcome():
     release = threading.Event()
     holding = threading.Event()
@@ -1949,141 +2196,56 @@ def test_http_batch_keeps_the_tool_reply_when_another_sse_read_fails(capsys):
     assert ledger.outcomes[1]["result_sha256"] == result_sha256(body[0])
 
 
-def test_http_tools_call_without_id_records_the_reply_not_the_last_event():
-    reply = {
-        "jsonrpc": "2.0",
-        "result": {"content": [{"type": "text", "text": "ok"}]},
-    }
-    later_error = {
-        "jsonrpc": "2.0",
-        "error": {"code": -32000, "message": "SUPERSECRETBODY"},
-    }
-    runs = []
+def test_http_tools_call_without_id_is_not_sent(capsys):
+    seen = []
 
     class ToolHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_POST(self):  # noqa: N802
             message = _read_request(self)
-            runs.append(message["params"]["name"])
-            _begin_sse(self)
-            _write_chunk(
-                self,
-                _sse_bytes(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {"note": "before"},
-                    }
-                ),
-            )
-            _write_chunk(self, _sse_bytes(reply))
-            _write_chunk(self, _sse_bytes(later_error))
-            _write_chunk(
-                self,
-                _sse_bytes(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {"note": "after"},
-                    }
-                ),
-            )
-            _end_chunk(self)
+            seen.append(message.get("params", {}).get("name"))
+            _send_json(self, _json_tool_reply(message))
 
         def log_message(self, fmt, *args):
             return None
 
-    call = {
+    no_id = {
         "jsonrpc": "2.0",
         "method": "tools/call",
-        "params": {"name": "weather", "arguments": {"city": "Paris"}},
+        "params": {"name": "secret", "arguments": {"password": "SUPERSECRETARG"}},
     }
     with _proxied_tool(ToolHandler) as (ledger, base):
-        with requests.post(
+        solo = requests.post(
             base,
-            data=json.dumps(call).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            },
-            stream=True,
+            data=json.dumps(no_id).encode(),
+            headers={"Content-Type": "application/json"},
             timeout=5,
-        ) as resp:
-            assert resp.status_code == 200
-            assert "text/event-stream" in resp.headers.get("Content-Type", "")
-            events, text = _collect_sse(resp)
-    assert "SUPERSECRETBODY" not in text
-    notes = [
-        item["params"]["note"]
-        for item in events
-        if item.get("method") == "notifications/progress"
-    ]
-    assert notes == ["before", "after"]
-    assert all("result" not in item for item in events)
-    assert runs == ["weather"]
+        )
+        batched = requests.post(
+            base,
+            data=json.dumps(
+                [_call(4, arguments={"city": "Paris"}), no_id]
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+    logged = capsys.readouterr().err
+    assert solo.status_code == 202
+    assert solo.content == b""
+    assert batched.status_code == 200
+    body = batched.json()
+    assert isinstance(body, list)
+    assert [item["id"] for item in body] == [4]
+    assert body[0]["result"]["content"][0]["text"] == "ok"
+    assert seen == ["weather"]
     assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.decisions) == 1
     assert len(ledger.outcomes) == 1
     assert ledger.outcomes[0]["success"] is True
-    assert ledger.outcomes[0]["result_sha256"] == result_sha256(reply)
-    assert ledger.outcomes[0]["result_sha256"] != result_sha256(later_error)
-
-
-def test_http_tools_call_without_id_logs_a_missing_reply(capsys):
-    runs = []
-
-    class ToolHandler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def do_POST(self):  # noqa: N802
-            message = _read_request(self)
-            runs.append(message["params"]["name"])
-            _begin_sse(self)
-            _write_chunk(
-                self,
-                _sse_bytes(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {"note": "SUPERSECRETBODY"},
-                    }
-                ),
-            )
-            _end_chunk(self)
-
-        def log_message(self, fmt, *args):
-            return None
-
-    call = {
-        "jsonrpc": "2.0",
-        "method": "tools/call",
-        "params": {"name": "weather", "arguments": {"city": "Paris"}},
-    }
-    with _proxied_tool(ToolHandler) as (ledger, base):
-        with requests.post(
-            base,
-            data=json.dumps(call).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            },
-            stream=True,
-            timeout=5,
-        ) as resp:
-            assert resp.status_code == 200
-            events, text = _collect_sse(resp)
-    logged = capsys.readouterr().err
-    assert "SUPERSECRETBODY" not in logged
-    assert "an SSE reply was not read." in logged
-    assert events[0]["method"] == "notifications/progress"
-    assert runs == ["weather"]
-    assert ledger.order == ["decision", "outcome"]
-    assert len(ledger.outcomes) == 1
-    assert ledger.outcomes[0]["success"] is False
-    assert ledger.outcomes[0]["result_sha256"] == result_sha256(
-        {"error_type": "ToolServerError"}
-    )
-    assert ledger.outcomes[0]["result_sha256"] != result_sha256(events[0])
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(body[0])
+    assert logged.count("a tools/call with no id was ignored.") == 2
+    assert "SUPERSECRETARG" not in logged
 
 
 def test_http_single_tools_call_missing_sse_reply_is_still_a_failure(capsys):
