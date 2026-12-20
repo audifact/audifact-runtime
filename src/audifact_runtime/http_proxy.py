@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
+from collections.abc import Iterable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -41,20 +43,79 @@ def _header_map(source: Any) -> dict[str, str]:
     return found
 
 
+_SSE_SKIPPED = "audifact-runtime: an SSE event was skipped."
+_SSE_IGNORED = "audifact-runtime: an SSE array item was ignored."
+
+
+def _data_field(line: str) -> str:
+    """Value of one ``data:`` field. One leading space is the field separator."""
+    value = line[5:]
+    if value.startswith(" "):
+        return value[1:]
+    return value
+
+
+def _objects_from_payload(payload: str) -> Iterator[dict[str, Any]]:
+    """JSON objects in one SSE event. The event body is never logged."""
+    stripped = payload.strip()
+    if not stripped or stripped == "[DONE]":
+        return
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError:
+        print(_SSE_SKIPPED, file=sys.stderr)
+        return
+    if isinstance(parsed, dict):
+        yield parsed
+        return
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict):
+                yield item
+            else:
+                print(_SSE_IGNORED, file=sys.stderr)
+        return
+    print(_SSE_SKIPPED, file=sys.stderr)
+
+
+def _iter_sse_objects(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+    """Yield JSON objects from SSE events.
+
+    Data lines of one event are joined with newlines. The event ends at a
+    blank line, or when the line iterator ends. A JSON array yields each
+    object in that array.
+    """
+    data_lines: list[str] = []
+    for line in lines:
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", "replace")
+        line = line.rstrip("\r")
+        if line == "":
+            if data_lines:
+                yield from _objects_from_payload("\n".join(data_lines))
+                data_lines = []
+            continue
+        if line.startswith("data:"):
+            data_lines.append(_data_field(line))
+    if data_lines:
+        yield from _objects_from_payload("\n".join(data_lines))
+
+
+def _response_lines(resp: requests.Response) -> Iterator[str]:
+    for line in resp.iter_lines(decode_unicode=True):
+        if line is None:
+            continue
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", "replace")
+        else:
+            line = str(line)
+        yield line
+
+
 def _last_sse_json(text: str) -> dict[str, Any]:
     found: dict[str, Any] | None = None
-    for line in text.splitlines():
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if not data or data == "[DONE]":
-            continue
-        try:
-            parsed = json.loads(data)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            found = parsed
+    for item in _iter_sse_objects(text.splitlines()):
+        found = item
     if found is None:
         raise ToolServerError("The tool server returned a response that is not JSON.")
     return found
@@ -127,23 +188,9 @@ class _SseResponse:
         writer.flush()
 
 
-def _iter_sse_dicts(resp: requests.Response):
-    for line in resp.iter_lines(decode_unicode=True):
-        if not line:
-            continue
-        if isinstance(line, bytes):
-            line = line.decode("utf-8", "replace")
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if not data or data == "[DONE]":
-            continue
-        try:
-            parsed = json.loads(data)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            yield parsed
+def _iter_sse_dicts(resp: requests.Response) -> Iterator[dict[str, Any]]:
+    # iter_lines keeps a data line that arrives in more than one TCP chunk.
+    yield from _iter_sse_objects(_response_lines(resp))
 
 
 class HttpUpstream:

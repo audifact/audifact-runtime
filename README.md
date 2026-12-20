@@ -83,7 +83,7 @@ The listen path is not appended. Every request is forwarded to the `--upstream` 
 
 Headers from the harness, including a tool-server `X-API-Key` or `Mcp-Session-Id`, are forwarded to the upstream server. The Audifact API key stays on the Audifact request only.
 
-A gated `tools/call` whose upstream body is one JSON-RPC object is returned as JSON. A server-sent event stream that contains only that object is returned as JSON too. When the stream also contains a server request or a notification, each of those events is forwarded to the harness as it arrives, as chunked server-sent events. The harness answer is passed back to the tool server while the call is still waiting. The outcome uses the tool reply whose id matches the call, not a later event in the stream. Other requests are returned with the upstream status and body.
+A gated `tools/call` whose upstream body is one JSON-RPC object is returned as JSON. A server-sent event stream that contains only that object is returned as JSON too. Data lines of one server-sent event are joined with newlines and read when the event ends. A JSON array is read one object at a time. An array item that is not an object is logged and ignored. An event that cannot be read, or that is not an object or a list, is logged and skipped. The log does not include the event body. When the stream also contains a server request or a notification, each of those events is forwarded to the harness as it arrives, as chunked server-sent events. The harness answer is passed back to the tool server while the call is still waiting. The outcome uses the tool reply whose id matches the call, not a later event in the stream. Other requests are returned with the upstream status and body.
 
 ## What is stored
 

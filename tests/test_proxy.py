@@ -1,5 +1,6 @@
 """MCP proxy: gate tools/call, pass everything else through."""
 
+import contextlib
 import io
 import json
 import os
@@ -935,3 +936,352 @@ def _read_frame(stream):
     if thread.is_alive():
         raise AssertionError("timed out waiting for an MCP frame")
     return found[0]
+
+
+@contextlib.contextmanager
+def _proxied_tool(handler):
+    tool_httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    tool_httpd.daemon_threads = True
+    threading.Thread(target=tool_httpd.serve_forever, daemon=True).start()
+    ledger = FakeLedger()
+    proxy = serve_http(
+        "127.0.0.1",
+        0,
+        f"http://127.0.0.1:{tool_httpd.server_address[1]}/mcp",
+        ledger,
+        2.0,
+    )
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{proxy.server_address[1]}/mcp"
+    try:
+        yield ledger, base
+    finally:
+        proxy.shutdown()
+        tool_httpd.shutdown()
+        proxy.server_close()
+        tool_httpd.server_close()
+
+
+def _begin_sse(handler):
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Transfer-Encoding", "chunked")
+    handler.end_headers()
+
+
+def _read_request(handler):
+    length = int(handler.headers.get("Content-Length", "0"))
+    return json.loads(handler.rfile.read(length))
+
+
+def test_http_sse_joins_a_tool_reply_split_across_data_lines():
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            _begin_sse(self)
+            # Two TCP chunks, and no blank line. The event ends with the stream.
+            _write_chunk(self, b'data: {"jsonrpc":"2.0","id":4,"result":\n')
+            _write_chunk(self, b'data: {"content":[{"type":"text","text":"split"}]}}\n')
+            _write_chunk(self, b"")
+
+        def log_message(self, fmt, *args):
+            return None
+
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        reply = requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            timeout=5,
+        )
+    assert reply.status_code == 200
+    assert "text/event-stream" not in reply.headers.get("Content-Type", "")
+    body = reply.json()
+    assert body["id"] == 4
+    assert body["result"]["content"][0]["text"] == "split"
+    assert runs == ["weather"]
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.decisions) == 1
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(body)
+
+
+def test_http_sse_split_request_reaches_the_harness():
+    state = {"runs": [], "log": [], "answers": [], "got_answer": threading.Event()}
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            if "method" not in message:
+                state["answers"].append(message)
+                state["got_answer"].set()
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            state["runs"].append(message["params"]["name"])
+            _begin_sse(self)
+            _write_chunk(self, b'data: {"jsonrpc":"2.0","method":"notifications/progress",\n')
+            _write_chunk(self, b'data: "params":{"note":"start"}}\n')
+            _write_chunk(self, b"\n")
+            _write_chunk(self, b'data: {"jsonrpc":"2.0","id":"roots-1",\n')
+            _write_chunk(self, b'data: "method":"roots/list"}\n')
+            _write_chunk(self, b"\n")
+            if state["got_answer"].wait(3):
+                answer = state["answers"][-1]
+                state["log"].append("answer:" + str(answer.get("id")))
+                state["log"].append("has_method:" + str("method" in answer))
+            else:
+                state["log"].append("no-answer")
+            done = {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"content": [{"type": "text", "text": "ok"}]},
+            }
+            _write_chunk(self, b"data: " + json.dumps(done, separators=(",", ":")).encode() + b"\n\n")
+            _write_chunk(self, b"")
+
+        def log_message(self, fmt, *args):
+            return None
+
+    events = []
+    posted = False
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line or not str(line).startswith("data:"):
+                    continue
+                event = json.loads(str(line)[5:].strip())
+                events.append(event)
+                if event.get("method") == "roots/list" and not posted:
+                    answer = requests.post(
+                        base,
+                        data=json.dumps(
+                            {"jsonrpc": "2.0", "id": "roots-1", "result": {"roots": []}}
+                        ).encode(),
+                        headers={"Content-Type": "application/json"},
+                        timeout=2,
+                    )
+                    assert answer.status_code == 202
+                    posted = True
+    assert posted
+    assert events[0]["method"] == "notifications/progress"
+    assert events[0]["params"]["note"] == "start"
+    assert events[1] == {"jsonrpc": "2.0", "id": "roots-1", "method": "roots/list"}
+    assert events[2]["id"] == 4
+    assert events[2]["result"]["content"][0]["text"] == "ok"
+    assert state["log"] == ["answer:roots-1", "has_method:False"]
+    assert state["runs"] == ["weather"]
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(events[2])
+
+
+def test_http_sse_array_tool_reply_is_recorded(capsys):
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            reply = {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"content": [{"type": "text", "text": "array"}]},
+            }
+            raw = json.dumps(["SUPERSECRETITEM", reply], separators=(",", ":")).encode()
+            _begin_sse(self)
+            _write_chunk(self, b"data: " + raw + b"\n\n")
+            _write_chunk(self, b"")
+
+        def log_message(self, fmt, *args):
+            return None
+
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        response = requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            timeout=5,
+        )
+    logged = capsys.readouterr().err
+    assert response.status_code == 200
+    assert "text/event-stream" not in response.headers.get("Content-Type", "")
+    body = response.json()
+    assert body["result"]["content"][0]["text"] == "array"
+    assert "SUPERSECRETITEM" not in response.text
+    assert "SUPERSECRETITEM" not in logged
+    assert "an SSE array item was ignored." in logged
+    assert runs == ["weather"]
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(body)
+
+
+def test_http_sse_array_requests_reach_the_harness():
+    state = {"runs": [], "log": [], "answers": [], "got_answer": threading.Event()}
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            if "method" not in message:
+                state["answers"].append(message)
+                state["got_answer"].set()
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            state["runs"].append(message["params"]["name"])
+            batch = [
+                {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"note": "start"}},
+                {"jsonrpc": "2.0", "id": "roots-1", "method": "roots/list"},
+            ]
+            _begin_sse(self)
+            _write_chunk(
+                self,
+                b"data: " + json.dumps(batch, separators=(",", ":")).encode() + b"\n\n",
+            )
+            if state["got_answer"].wait(3):
+                answer = state["answers"][-1]
+                state["log"].append("answer:" + str(answer.get("id")))
+            else:
+                state["log"].append("no-answer")
+            done = {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"content": [{"type": "text", "text": "ok"}]},
+            }
+            _write_chunk(self, b"data: " + json.dumps(done, separators=(",", ":")).encode() + b"\n\n")
+            _write_chunk(self, b"")
+
+        def log_message(self, fmt, *args):
+            return None
+
+    events = []
+    posted = False
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line or not str(line).startswith("data:"):
+                    continue
+                event = json.loads(str(line)[5:].strip())
+                events.append(event)
+                if event.get("method") == "roots/list" and not posted:
+                    answer = requests.post(
+                        base,
+                        data=json.dumps(
+                            {"jsonrpc": "2.0", "id": "roots-1", "result": {"roots": []}}
+                        ).encode(),
+                        headers={"Content-Type": "application/json"},
+                        timeout=2,
+                    )
+                    assert answer.status_code == 202
+                    posted = True
+    assert posted
+    assert events[0]["method"] == "notifications/progress"
+    assert events[0]["params"]["note"] == "start"
+    assert events[1]["method"] == "roots/list"
+    assert events[1]["id"] == "roots-1"
+    assert events[2]["result"]["content"][0]["text"] == "ok"
+    assert state["log"] == ["answer:roots-1"]
+    assert state["runs"] == ["weather"]
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(events[2])
+    assert ledger.outcomes[0]["result_sha256"] != result_sha256(events[0])
+    assert ledger.outcomes[0]["result_sha256"] != result_sha256(events[1])
+
+
+def test_http_sse_unreadable_event_is_logged_and_skipped(capsys):
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            _begin_sse(self)
+            if message["id"] == 4:
+                _write_chunk(self, b'data: "SUPERSECRETSTRING"\n\n')
+                _write_chunk(self, b'data: {"broken":"SUPERSECRETSSE"\n\n')
+                ok = {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                }
+                _write_chunk(
+                    self,
+                    b"data: " + json.dumps(ok, separators=(",", ":")).encode() + b"\n\n",
+                )
+            else:
+                _write_chunk(self, b'data: {"broken":"SUPERSECRETSSE"\n\n')
+            _write_chunk(self, b"")
+
+        def log_message(self, fmt, *args):
+            return None
+
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        kept = requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+        missed = requests.post(
+            base,
+            data=json.dumps(_call(5, arguments={"city": "Paris"})).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+    logged = capsys.readouterr().err
+    assert kept.status_code == 200
+    assert kept.json()["result"]["content"][0]["text"] == "ok"
+    assert missed.status_code == 200
+    assert missed.json()["error"]["message"] == "The tool failed."
+    assert logged.count("an SSE event was skipped.") == 3
+    assert "SUPERSECRETSTRING" not in logged
+    assert "SUPERSECRETSSE" not in logged
+    assert runs == ["weather", "weather"]
+    assert ledger.order == ["decision", "outcome", "decision", "outcome"]
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(kept.json())
+    assert ledger.outcomes[1]["success"] is False
+    assert ledger.outcomes[1]["result_sha256"] == result_sha256(
+        {"error_type": "ToolServerError"}
+    )
