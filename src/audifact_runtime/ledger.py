@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import json
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -350,6 +352,9 @@ class ClientLedger:
                 timeout=timeout,
                 debug=False,
             )
+        self._default_timeout = float(timeout)
+        self._clients: dict[float, AudifactClient] = {}
+        self._clients_lock = threading.Lock()
         self._agent_name = agent_name
         self._public_key = self._client.public_key
         self._registered = False
@@ -373,6 +378,33 @@ class ClientLedger:
         except Exception as exc:
             _raise_sdk(exc, outcome=outcome)
 
+    def _borrow(self, timeout: float) -> AudifactClient:
+        """A client for this timeout. The shared client's timeout stays put.
+
+        The SDK reads ``timeout`` from the client at send time. A second
+        client carries a different timeout so a flush and a gated call can
+        both be in flight.
+        """
+        timeout = float(timeout)
+        if timeout == self._default_timeout:
+            return self._client
+        with self._clients_lock:
+            client = self._clients.get(timeout)
+            if client is None:
+                client = copy.copy(self._client)
+                client.timeout = timeout
+                client.session = requests.Session()
+                client.session.headers["Connection"] = "close"
+                api_key = self._client.session.headers.get("X-API-Key")
+                if api_key:
+                    client.session.headers["X-API-Key"] = api_key
+                client._org_cache = None
+                self._clients[timeout] = client
+            cache = self._client._agent_id_cache
+            if cache is not None:
+                client._agent_id_cache = cache
+            return client
+
     def log_decision(
         self,
         *,
@@ -382,8 +414,8 @@ class ClientLedger:
         timeout: float,
     ) -> str:
         del tool_name
-        self._client.timeout = timeout
         self._ensure_registered()
+        client = self._borrow(timeout)
         fields = _decision_body(
             label=label,
             tool_call_sha256=tool_call_sha256,
@@ -392,7 +424,7 @@ class ClientLedger:
         fields.pop("agent_name", None)
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                result = self._client.log_decision(**fields)
+                result = client.log_decision(**fields)
         except Exception as exc:
             _raise_sdk(exc)
         event_hash = _event_hash_from_mapping(result)
@@ -409,8 +441,8 @@ class ClientLedger:
         label: str,
         timeout: float,
     ) -> str:
-        self._client.timeout = timeout
         self._ensure_registered(outcome=True)
+        client = self._borrow(timeout)
         fields = _outcome_body(
             decision_event_hash=decision_event_hash,
             result_sha256=result_sha256,
@@ -421,7 +453,7 @@ class ClientLedger:
         fields.pop("agent_name", None)
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                result = self._client.log_outcome(**fields)
+                result = client.log_outcome(**fields)
         except Exception as exc:
             _raise_sdk(exc, outcome=True)
         event_hash = _event_hash_from_mapping(result)

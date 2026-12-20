@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import stat
 import threading
 import time
@@ -424,6 +425,7 @@ def test_database_and_directory_are_owner_only(tmp_path):
     previous = os.umask(0o022)
     try:
         assert store.add(_sample())
+        assert store.entries()
     finally:
         os.umask(previous)
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
@@ -440,6 +442,50 @@ def test_database_and_directory_are_owner_only(tmp_path):
     assert _may_restrict(directory) is True
     assert _may_restrict(Path("/tmp")) is False
     assert _may_restrict(Path.home()) is False
+
+
+def test_database_operation_does_not_change_the_process_umask(tmp_path, monkeypatch):
+    directory = tmp_path / "audifact-runtime"
+    directory.mkdir()
+    store = PendingStore(directory / "pending.sqlite")
+    started = threading.Event()
+    release = threading.Event()
+    real_connect = sqlite3.connect
+
+    def slow_connect(*args, **kwargs):
+        started.set()
+        assert release.wait(3)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr("audifact_runtime.pending.sqlite3.connect", slow_connect)
+    previous = os.umask(0o022)
+    holder = {}
+
+    def add():
+        holder["added"] = store.add(_sample())
+
+    worker = threading.Thread(target=add)
+    worker.start()
+    try:
+        assert started.wait(3)
+        side = tmp_path / "other.txt"
+        descriptor = os.open(str(side), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        os.close(descriptor)
+        # Ambient umask is 022, so this file is 0644. A process umask of 077
+        # would have made it 0600.
+        assert stat.S_IMODE(side.stat().st_mode) == 0o644
+    finally:
+        release.set()
+        worker.join(3)
+        os.umask(previous)
+    assert not worker.is_alive()
+    assert holder["added"] is True
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    for suffix in ("-wal", "-shm"):
+        side_file = Path(str(store.path) + suffix)
+        assert side_file.exists()
+        assert stat.S_IMODE(side_file.stat().st_mode) == 0o600
 
 
 def test_duplicate_decision_keeps_the_first_row(tmp_path):

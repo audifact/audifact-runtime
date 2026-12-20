@@ -7,6 +7,7 @@ import io
 import json
 import sys
 import threading
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -16,7 +17,8 @@ from nacl.signing import VerifyKey
 
 from audifact_runtime.__main__ import main
 from audifact_runtime.errors import ReceiptError
-from audifact_runtime.gate import gate_tool_call
+from audifact_runtime.gate import PendingFlusher, gate_tool_call
+from audifact_runtime.pending import PendingOutcome, PendingStore
 from audifact_runtime.hashing import result_sha256, tool_call_sha256
 from audifact_runtime.ledger import (
     ClientLedger,
@@ -279,6 +281,123 @@ def test_client_timeout_does_not_run_tool(monkeypatch):
     assert result.blocked is True
     assert "timed out" in result.error
     assert "SUPERSECRETARG" not in result.error
+    assert keys["private_key"] not in stderr.getvalue()
+
+
+def test_gated_outcome_and_flush_use_separate_timeouts(tmp_path, monkeypatch):
+    keys = AudifactClient.generate_keypair()
+    first_outcome = threading.Event()
+    both_outcomes = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    outcome_timeouts = []
+    shared_timeouts = []
+    decision_timeouts = []
+
+    class FakeResp:
+        def __init__(self, payload, status=200):
+            self.status_code = status
+            self.ok = status < 400
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    ledger_box = {}
+
+    def fake_post(self, url, data=None, **kwargs):
+        if str(url).endswith("/agents"):
+            return FakeResp({"id": "agent-1"})
+        raw = data if isinstance(data, bytes) else str(data).encode()
+        body = json.loads(raw)
+        request_timeout = kwargs.get("timeout")
+        if body.get("event_type") == "decision":
+            decision_timeouts.append(request_timeout)
+            shared_timeouts.append(ledger_box["ledger"]._client.timeout)
+            return FakeResp({"event_hash": "ab" * 32, "status": "accepted"})
+        with lock:
+            outcome_timeouts.append(request_timeout)
+            shared_timeouts.append(ledger_box["ledger"]._client.timeout)
+            if len(outcome_timeouts) == 1:
+                first_outcome.set()
+            if len(outcome_timeouts) == 2:
+                both_outcomes.set()
+        assert both_outcomes.wait(5)
+        assert release.wait(5)
+        return FakeResp({"event_hash": "cd" * 32, "status": "accepted"})
+
+    monkeypatch.setattr(requests.Session, "post", fake_post)
+    monkeypatch.setattr(
+        requests.Session,
+        "get",
+        lambda self, url, **kwargs: (_ for _ in ()).throw(AssertionError(url)),
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        ledger = ClientLedger(
+            api_key="test-audifact-key",
+            base_url="http://127.0.0.1:9",
+            agent_name="runtime-test",
+            private_key_b64=keys["private_key"],
+            timeout=10,
+        )
+    ledger_box["ledger"] = ledger
+    assert ledger._client.timeout == 10
+    store = PendingStore(tmp_path / "pending.sqlite")
+    assert store.add(
+        PendingOutcome(
+            decision_event_hash="11" * 32,
+            result_sha256="22" * 32,
+            success=True,
+            tool_name="weather",
+            recorded_at="2026-01-01T00:00:00Z",
+            request_id="old",
+        ),
+        now=datetime.now(timezone.utc) - timedelta(hours=1),
+    )
+    flusher = PendingFlusher(store, ledger, timeout=7.5, interval=30)
+    runs = []
+
+    def invoke():
+        runs.append("weather")
+        return {"ok": True}
+
+    result_box = {}
+
+    def run_gate():
+        result_box["result"] = gate_tool_call(
+            "weather",
+            {"city": "Paris"},
+            invoke,
+            ledger=ledger,
+            timeout=2.5,
+            pending=store,
+            flusher=flusher,
+        )
+
+    flusher.start()
+    try:
+        assert first_outcome.wait(5)
+        gate = threading.Thread(target=run_gate)
+        gate.start()
+        assert both_outcomes.wait(5)
+        assert ledger._client.timeout == 10
+        assert set(outcome_timeouts) == {7.5, 2.5}
+        release.set()
+        gate.join(5)
+    finally:
+        release.set()
+        flusher.stop()
+    result = result_box["result"]
+    assert result.ran is True
+    assert result.blocked is False
+    assert runs == ["weather"]
+    assert decision_timeouts == [2.5]
+    assert set(outcome_timeouts) == {7.5, 2.5}
+    assert shared_timeouts
+    assert set(shared_timeouts) == {10}
+    assert ledger._client.timeout == 10
     assert keys["private_key"] not in stderr.getvalue()
 
 

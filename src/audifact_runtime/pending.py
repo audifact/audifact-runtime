@@ -225,59 +225,54 @@ class PendingStore:
 
     def _run(self, work):
         with self._thread_lock:
-            previous = os.umask(0o077)
             try:
-                try:
-                    conn = self._connection()
-                    self._chmod_files()
-                    conn.execute("BEGIN IMMEDIATE")
-                except PendingFileError:
-                    raise
-                except sqlite3.Error:
-                    self._drop_connection()
-                    raise PendingFileError(
-                        "Could not read the pending outcome database."
-                    ) from None
-                try:
-                    result = work(conn)
-                    conn.execute("COMMIT")
-                except PendingFileError:
-                    self._rollback()
-                    raise
-                except sqlite3.Error:
-                    self._rollback()
-                    self._drop_connection()
-                    raise PendingFileError(
-                        "Could not read the pending outcome database."
-                    ) from None
-                except Exception:
-                    self._rollback()
-                    raise
+                conn = self._connection()
                 self._chmod_files()
-                return result
-            finally:
-                os.umask(previous)
+                conn.execute("BEGIN IMMEDIATE")
+            except PendingFileError:
+                raise
+            except sqlite3.Error:
+                self._drop_connection()
+                raise PendingFileError(
+                    "Could not read the pending outcome database."
+                ) from None
+            try:
+                result = work(conn)
+                conn.execute("COMMIT")
+            except PendingFileError:
+                self._rollback()
+                raise
+            except sqlite3.Error:
+                self._rollback()
+                self._drop_connection()
+                raise PendingFileError(
+                    "Could not read the pending outcome database."
+                ) from None
+            except Exception:
+                self._rollback()
+                raise
+            self._chmod_files()
+            return result
 
     def _connection(self) -> sqlite3.Connection:
         self._ensure_directory()
         if self._conn is not None:
             return self._conn
         self._require_database_file()
-        previous = os.umask(0o077)
         try:
-            try:
-                conn = sqlite3.connect(
-                    self.path,
-                    timeout=0.2,
-                    isolation_level=None,
-                    check_same_thread=False,
-                )
-            except sqlite3.Error:
-                raise PendingFileError(
-                    "Could not read the pending outcome database."
-                ) from None
-        finally:
-            os.umask(previous)
+            conn = sqlite3.connect(
+                self.path,
+                timeout=0.2,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+        except sqlite3.Error:
+            self._chmod_files()
+            raise PendingFileError(
+                "Could not read the pending outcome database."
+            ) from None
+        # SQLite creates the database as it opens. Set the mode before the next call.
+        self._chmod_files()
         try:
             conn.execute("PRAGMA busy_timeout=200")
             # WAL keeps -wal and -shm beside the database. Those are chmod'd too.
@@ -286,9 +281,11 @@ class PendingStore:
             self._chmod_files()
         except sqlite3.Error:
             conn.close()
+            self._chmod_files()
             raise PendingFileError("Could not read the pending outcome database.") from None
         except PendingFileError:
             conn.close()
+            self._chmod_files()
             raise
         self._conn = conn
         return conn
