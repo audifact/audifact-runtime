@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -73,12 +74,90 @@ def _parse_rpc(resp: requests.Response) -> dict[str, Any]:
     return parsed
 
 
+class _SseResponse:
+    """Chunked server-sent events on the harness response, started on the first event.
+
+    A tools/call whose stream is only the tool reply never starts this. The
+    handler then returns that reply as one JSON body, as before.
+    """
+
+    def __init__(self, handler: BaseHTTPRequestHandler):
+        self._handler = handler
+        self.session_id: str | None = None
+        self.started = False
+        self.delivered = False
+        self._finished = False
+
+    def send(self, event: dict[str, Any], *, result: bool = False) -> None:
+        if self._finished:
+            return
+        if not self.started:
+            self._start()
+        if result:
+            self.delivered = True
+        data = b"data: " + encode_reply(event) + b"\n\n"
+        self._chunk(data)
+
+    def finish(self) -> None:
+        if not self.started or self._finished:
+            return
+        self._chunk(b"")
+        self._finished = True
+
+    def _start(self) -> None:
+        handler = self._handler
+        # A small event must leave before the harness answers. Nagle would
+        # hold it, and the tool server is waiting on that answer.
+        handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Cache-Control", "no-cache")
+        handler.send_header("Transfer-Encoding", "chunked")
+        if self.session_id:
+            handler.send_header("Mcp-Session-Id", self.session_id)
+        handler.end_headers()
+        self.started = True
+
+    def _chunk(self, data: bytes) -> None:
+        writer = self._handler.wfile
+        writer.write(f"{len(data):x}\r\n".encode("ascii"))
+        if data:
+            writer.write(data)
+        writer.write(b"\r\n")
+        writer.flush()
+
+
+def _iter_sse_dicts(resp: requests.Response):
+    for line in resp.iter_lines(decode_unicode=True):
+        if not line:
+            continue
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", "replace")
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            parsed = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            yield parsed
+
+
 class HttpUpstream:
     """POST one JSON-RPC message to the real MCP server."""
 
-    def __init__(self, url: str, request_headers: Any):
+    def __init__(
+        self,
+        url: str,
+        request_headers: Any,
+        sink: _SseResponse | None = None,
+    ):
         self._url = url
         self._request_headers = request_headers
+        self._sink = sink
         self.session_id: str | None = None
 
     def exchange(self, message: dict[str, Any]) -> dict[str, Any] | None:
@@ -94,16 +173,74 @@ class HttpUpstream:
                 headers=headers,
                 timeout=None,
                 allow_redirects=False,
+                stream=True,
             )
         except requests.RequestException:
             raise ToolServerError("The tool server rejected the call.") from None
-        session_id = resp.headers.get("Mcp-Session-Id")
-        if session_id:
-            self.session_id = session_id
         try:
+            session_id = resp.headers.get("Mcp-Session-Id")
+            if session_id:
+                self.session_id = session_id
+                if self._sink is not None:
+                    self._sink.session_id = session_id
+            streamed = (
+                self._sink is not None
+                and "text/event-stream" in resp.headers.get("Content-Type", "")
+                and "id" in message
+                and "method" in message
+            )
+            if streamed:
+                return self._exchange_sse(resp, message["id"])
             return _parse_rpc(resp)
         finally:
             resp.close()
+
+    def _exchange_sse(self, resp: requests.Response, wanted: Any) -> dict[str, Any]:
+        """Forward server requests and notifications as they arrive.
+
+        The tool reply is the first event whose id matches this call and
+        which has no method. A stream that is only that reply is not
+        forwarded here. The caller returns it as JSON.
+        """
+        pending: list[dict[str, Any]] = []
+        matched: dict[str, Any] | None = None
+        try:
+            for event in _iter_sse_dicts(resp):
+                is_reply = (
+                    matched is None
+                    and event.get("id") == wanted
+                    and "method" not in event
+                )
+                if is_reply:
+                    matched = event
+                    if self._sink is not None and self._sink.started:
+                        self._sink.send(event, result=True)
+                    else:
+                        pending.append(event)
+                    continue
+                pending.append(event)
+                self._flush_sse(pending, matched)
+                pending.clear()
+        except requests.RequestException:
+            if matched is None:
+                raise ToolServerError("The tool server rejected the call.") from None
+        if matched is None:
+            if self._sink is not None and self._sink.started:
+                raise ToolServerError("The tool server closed.")
+            raise ToolServerError(
+                "The tool server returned a response that is not JSON."
+            )
+        return matched
+
+    def _flush_sse(
+        self,
+        pending: list[dict[str, Any]],
+        matched: dict[str, Any] | None,
+    ) -> None:
+        if self._sink is None:
+            return
+        for event in pending:
+            self._sink.send(event, result=event is matched)
 
 
 class RuntimeHTTPServer(ThreadingHTTPServer):
@@ -202,7 +339,8 @@ def make_handler(
             if not contains_tools_call(message):
                 self._proxy_raw("POST", body)
                 return
-            tool_upstream = HttpUpstream(upstream, self.headers)
+            sse = _SseResponse(self)
+            tool_upstream = HttpUpstream(upstream, self.headers, sse)
             try:
                 reply = proxy_message(
                     message,
@@ -213,11 +351,30 @@ def make_handler(
                     flusher=flusher,
                 )
             except ToolServerError:
+                if sse.started:
+                    req_id = message.get("id") if isinstance(message, dict) else None
+                    sse.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32000,
+                                "message": "The tool server rejected the call.",
+                            },
+                        }
+                    )
+                    sse.finish()
+                    return
                 self._send(
                     502,
                     [("Content-Type", "application/json")],
                     b'{"error":"The tool server rejected the call."}',
                 )
+                return
+            if sse.started:
+                if reply is not None and not sse.delivered:
+                    sse.send(reply, result=True)
+                sse.finish()
                 return
             if reply is None:
                 self._send(202, [("Content-Type", "application/json")], b"")

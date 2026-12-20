@@ -69,7 +69,7 @@ A typical MCP client config:
 }
 ```
 
-Frames are MCP `Content-Length` messages on stdin and stdout. The tool server's own stderr is left attached to this process.
+Frames are MCP `Content-Length` messages on stdin and stdout. The tool server's own stderr is left attached to this process. While a `tools/call` is waiting, a harness response or notification is passed to the tool server, so a question the server asks in the middle of that call can be answered before the tool reply.
 
 ### Remote server (streamable HTTP)
 
@@ -83,7 +83,7 @@ The listen path is not appended. Every request is forwarded to the `--upstream` 
 
 Headers from the harness, including a tool-server `X-API-Key` or `Mcp-Session-Id`, are forwarded to the upstream server. The Audifact API key stays on the Audifact request only.
 
-A gated `tools/call` answer is returned as JSON. If the upstream speaks server-sent events, the runtime reads the JSON-RPC object out of that stream and returns it as JSON. Other requests are returned with the upstream status and body.
+A gated `tools/call` whose upstream body is one JSON-RPC object is returned as JSON. A server-sent event stream that contains only that object is returned as JSON too. When the stream also contains a server request or a notification, each of those events is forwarded to the harness as it arrives, as chunked server-sent events. The harness answer is passed back to the tool server while the call is still waiting. The outcome uses the tool reply whose id matches the call, not a later event in the stream. Other requests are returned with the upstream status and body.
 
 ## What is stored
 
@@ -142,7 +142,7 @@ If the outcome write fails after the tool has already run, the runtime tries tha
 
 The missed outcome is saved in a local SQLite database, one row per decision. The default path is `~/.local/state/audifact-runtime/pending.sqlite`. `AUDIFACT_PENDING_PATH` sets a different file path. The directory is owner-only (mode 0700). The database file is owner read and write only (mode 0600), and so are SQLite's `-wal`, `-shm`, and `-journal` files when they exist. The runtime does not change the mode of a shared directory such as `/tmp` or the home directory itself. Each row stores the decision `event_hash`, the result hash, and whether the tool succeeded. It also stores the tool name, the UTC time, and the MCP request id, as labels. It does not store arguments or the result body. The runtime log says the outcome is pending. A second miss for the same decision does not replace the first row. A `pending.json` file from an older version is left in place and is not read.
 
-A background thread sends due outcomes when the process starts, and again every 30 seconds while it runs. Before each gated tool call, that thread is paused so an older pending outcome is not sent in front of the new call. A send that has already reached Audifact is not waited on. The later outcome uses the saved decision `event_hash` as `decision_event_hash`. The tool is not run again. A row is removed when Audifact accepts the outcome. A row is also removed when Audifact answers `OUTCOME_ALREADY_RECORDED`, because that outcome is already on the ledger for the same decision. Any other refusal, or an Audifact that cannot be reached, leaves the row saved. The next try for that row waits 30 seconds after the first miss, then twice as long after each later refusal, up to one hour. The request id and the time stay in the database until the row is removed. They are not fields on the outcome event. The harness is not asked to remember the pair. The pair is the decision and the later outcome on Audifact.
+A background thread sends due outcomes when the process starts, and again every 30 seconds while it runs. Before each gated tool call, that thread is paused so an older pending outcome is not sent in front of the new call. Overlapping gated calls keep it paused until the last one finishes. A send that has already reached Audifact is not waited on. The later outcome uses the saved decision `event_hash` as `decision_event_hash`. The tool is not run again. A row is removed when Audifact accepts the outcome. A row is also removed when Audifact answers `OUTCOME_ALREADY_RECORDED`, because that outcome is already on the ledger for the same decision. Any other refusal, or an Audifact that cannot be reached, leaves the row saved. The next try for that row waits 30 seconds after the first miss, then twice as long after each later refusal, up to one hour. The request id and the time stay in the database until the row is removed. They are not fields on the outcome event. The harness is not asked to remember the pair. The pair is the decision and the later outcome on Audifact.
 
 The timeout covers the wait for Audifact. The wait for the tool server itself has no limit.
 
@@ -169,7 +169,7 @@ Whoever controls the machine can bypass this proxy. They can point the harness a
 
 Hashes are useful only when that second record exists. Audifact stores the digest, not the arguments or the result.
 
-This version does not gate tools a harness runs itself, and it does not ship framework adapters or a TypeScript client. A server request that asks the harness a question in the middle of a `tools/call` is not relayed back into that wait.
+This version does not gate tools a harness runs itself, and it does not ship framework adapters or a TypeScript client. A server request in the middle of a `tools/call` is relayed to the harness, and the harness answer is passed back to the tool server while that call waits. That request is not recorded as a tool result.
 
 ## Tests
 

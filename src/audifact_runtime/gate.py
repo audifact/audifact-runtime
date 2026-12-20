@@ -253,12 +253,14 @@ class PendingFlusher:
         self._timeout = timeout
         self._interval = interval
         self._stop = threading.Event()
-        self._paused = threading.Event()
+        self._pause_lock = threading.Lock()
+        self._active = 0
         self._thread: threading.Thread | None = None
 
     @property
     def paused(self) -> bool:
-        return self._paused.is_set()
+        with self._pause_lock:
+            return self._active > 0
 
     def start(self) -> None:
         if self._thread is not None:
@@ -279,14 +281,21 @@ class PendingFlusher:
         self._thread = None
 
     def pause(self) -> None:
-        """Do not start another outcome write. Do not wait if one is already running."""
-        self._paused.set()
+        """Do not start another outcome write. Do not wait if one is already running.
+
+        Each gated call takes one count. Overlapping calls stay paused until
+        every one of them has resumed.
+        """
+        with self._pause_lock:
+            self._active += 1
 
     def resume(self) -> None:
-        self._paused.clear()
+        with self._pause_lock:
+            if self._active > 0:
+                self._active -= 1
 
     def _can_continue(self) -> bool:
-        return not self._paused.is_set() and not self._stop.is_set()
+        return not self.paused and not self._stop.is_set()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -393,7 +402,8 @@ def gate_tool_call(
     tool result is returned without a retry and without a pause. A background
     flush sends the saved outcome later. This call pauses that flush first so
     an older outcome cannot delay this one, and it does not wait for a send
-    that has already started.
+    that has already started. Overlapping calls keep the flush paused until
+    the last one finishes.
     """
     if flusher is not None:
         flusher.pause()

@@ -3,8 +3,11 @@
 import io
 import json
 import os
+import socket
 import sys
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -12,13 +15,15 @@ import pytest
 import requests
 
 from audifact_runtime.framing import read_message, write_message
-from audifact_runtime.gate import DECISION_TIMEOUT
+from audifact_runtime.gate import DECISION_TIMEOUT, PendingFlusher
 from audifact_runtime.hashing import result_sha256, tool_call_sha256
 from audifact_runtime.http_proxy import serve_http
+from audifact_runtime.pending import PendingOutcome, PendingStore
 from audifact_runtime.proxy import proxy_message
 from audifact_runtime.stdio_proxy import serve_stdio
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_gate import FakeLedger  # noqa: E402
+from test_pending import ScriptedLedger  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -501,6 +506,398 @@ def test_http_proxy_gates_and_forwards():
         proxy.server_close()
         tool_httpd.server_close()
         audi_httpd.server_close()
+
+
+MIDCALL_SCRIPT = r"""
+import os
+import sys
+
+sys.path.insert(0, os.environ["RUNTIME_SRC"])
+from audifact_runtime.framing import read_message, write_message
+
+log_path = os.environ["CALL_LOG"]
+
+
+def log(line):
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+while True:
+    msg = read_message(sys.stdin.buffer)
+    if msg is None:
+        break
+    if not isinstance(msg, dict):
+        continue
+    if msg.get("method") == "tools/call":
+        log("call")
+        write_message(
+            sys.stdout.buffer,
+            {"jsonrpc": "2.0", "id": "roots-1", "method": "roots/list"},
+        )
+        answer = read_message(sys.stdin.buffer)
+        if not isinstance(answer, dict):
+            log("no-answer")
+            break
+        log("answer:" + str(answer.get("id")))
+        log("has_method:" + str("method" in answer))
+        write_message(
+            sys.stdout.buffer,
+            {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"content": [{"type": "text", "text": "ok"}]},
+            },
+        )
+        continue
+    if "id" not in msg:
+        continue
+    write_message(
+        sys.stdout.buffer,
+        {"jsonrpc": "2.0", "id": msg["id"], "result": {"method": msg.get("method")}},
+    )
+"""
+
+
+def test_stdio_midcall_roots_list_is_answered_before_the_tool_reply(tmp_path):
+    script = tmp_path / "server.py"
+    script.write_text(MIDCALL_SCRIPT)
+    log = tmp_path / "calls.log"
+    ledger = FakeLedger()
+    parent_in_r, parent_in_w = os.pipe()
+    parent_out_r, parent_out_w = os.pipe()
+    env = os.environ.copy()
+    env["RUNTIME_SRC"] = str(SRC)
+    env["CALL_LOG"] = str(log)
+    thread = threading.Thread(
+        target=serve_stdio,
+        args=([sys.executable, str(script)], ledger, 2.0),
+        kwargs={
+            "stdin": os.fdopen(parent_in_r, "rb", buffering=0),
+            "stdout": os.fdopen(parent_out_w, "wb", buffering=0),
+            "env": env,
+        },
+        daemon=True,
+    )
+    thread.start()
+    writer = os.fdopen(parent_in_w, "wb", buffering=0)
+    reader = os.fdopen(parent_out_r, "rb", buffering=0)
+    try:
+        write_message(writer, _call(4, arguments={"city": "Paris"}))
+        question = _read_frame(reader)
+        assert question["method"] == "roots/list"
+        assert question["id"] == "roots-1"
+        write_message(
+            writer,
+            {"jsonrpc": "2.0", "id": "roots-1", "result": {"roots": []}},
+        )
+        tool = _read_frame(reader)
+        assert tool["id"] == 4
+        assert tool["result"]["content"][0]["text"] == "ok"
+        assert "method" not in tool
+        assert ledger.outcomes[0]["result_sha256"] == result_sha256(tool)
+    finally:
+        writer.close()
+        thread.join(timeout=3)
+        reader.close()
+    assert not thread.is_alive()
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "call",
+        "answer:roots-1",
+        "has_method:False",
+    ]
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.decisions) == 1
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is True
+
+
+def _write_chunk(handler, data: bytes) -> None:
+    handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    handler.wfile.write(f"{len(data):x}\r\n".encode("ascii"))
+    if data:
+        handler.wfile.write(data)
+    handler.wfile.write(b"\r\n")
+    handler.wfile.flush()
+
+
+def test_http_sse_midcall_forwards_events_and_the_answer():
+    state = {
+        "runs": [],
+        "log": [],
+        "answers": [],
+        "got_answer": threading.Event(),
+    }
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            message = json.loads(body)
+            if "method" not in message:
+                state["answers"].append(message)
+                state["got_answer"].set()
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if message["method"] != "tools/call":
+                payload = json.dumps(
+                    {"jsonrpc": "2.0", "id": message["id"], "result": {"method": message["method"]}}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            state["runs"].append(message["params"]["name"])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Mcp-Session-Id", "sess-mid")
+            self.end_headers()
+
+            def event(obj):
+                _write_chunk(self, b"data: " + json.dumps(obj, separators=(",", ":")).encode() + b"\n\n")
+
+            event({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"note": "start"}})
+            event({"jsonrpc": "2.0", "id": "roots-1", "method": "roots/list"})
+            if state["got_answer"].wait(3):
+                answer = state["answers"][-1]
+                state["log"].append("answer:" + str(answer.get("id")))
+                state["log"].append("has_method:" + str("method" in answer))
+            else:
+                state["log"].append("no-answer")
+            event(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                }
+            )
+            event({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"note": "tail"}})
+            _write_chunk(self, b"")
+
+        def log_message(self, fmt, *args):
+            return None
+
+    tool_httpd = ThreadingHTTPServer(("127.0.0.1", 0), ToolHandler)
+    tool_httpd.daemon_threads = True
+    tool_thread = threading.Thread(target=tool_httpd.serve_forever, daemon=True)
+    tool_thread.start()
+    ledger = FakeLedger()
+    proxy = serve_http(
+        "127.0.0.1",
+        0,
+        f"http://127.0.0.1:{tool_httpd.server_address[1]}/mcp",
+        ledger,
+        2.0,
+    )
+    proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    proxy_thread.start()
+    base = f"http://127.0.0.1:{proxy.server_address[1]}/mcp"
+    events = []
+    posted = False
+    try:
+        with requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Mcp-Session-Id": "from-harness",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            assert resp.headers.get("Mcp-Session-Id") == "sess-mid"
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line or not str(line).startswith("data:"):
+                    continue
+                event = json.loads(str(line)[5:].strip())
+                events.append(event)
+                if event.get("method") == "roots/list" and not posted:
+                    answer = requests.post(
+                        base,
+                        data=json.dumps(
+                            {"jsonrpc": "2.0", "id": "roots-1", "result": {"roots": []}}
+                        ).encode(),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Mcp-Session-Id": "sess-mid",
+                        },
+                        timeout=2,
+                    )
+                    assert answer.status_code == 202
+                    posted = True
+    finally:
+        proxy.shutdown()
+        tool_httpd.shutdown()
+        proxy.server_close()
+        tool_httpd.server_close()
+    assert posted
+    assert [item.get("method") for item in events[:2]] == [
+        "notifications/progress",
+        "roots/list",
+    ]
+    assert events[0]["params"]["note"] == "start"
+    assert events[2]["id"] == 4
+    assert events[2]["result"]["content"][0]["text"] == "ok"
+    assert "method" not in events[2]
+    assert events[3]["params"]["note"] == "tail"
+    assert state["log"] == ["answer:roots-1", "has_method:False"]
+    assert state["runs"] == ["weather"]
+    assert state["answers"][0]["id"] == "roots-1"
+    assert "method" not in state["answers"][0]
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.decisions) == 1
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(events[2])
+    assert ledger.outcomes[0]["result_sha256"] != result_sha256(events[3])
+
+
+def test_overlapping_http_calls_keep_the_flusher_paused(tmp_path):
+    store = PendingStore(tmp_path / "pending.sqlite")
+    saved = PendingOutcome(
+        decision_event_hash="ab" * 32,
+        result_sha256="cd" * 32,
+        success=True,
+        tool_name="weather",
+        recorded_at="2026-01-01T00:00:00Z",
+        request_id="old",
+    )
+    assert store.add(saved, now=datetime.now(timezone.utc) - timedelta(hours=1))
+    flush_ledger = ScriptedLedger()
+    flusher = PendingFlusher(store, flush_ledger, timeout=2, interval=0.05)
+    entered = {"n": 0}
+    both = threading.Event()
+    release = [threading.Event(), threading.Event()]
+    runs = []
+    state_lock = threading.Lock()
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            message = json.loads(body)
+            with state_lock:
+                index = entered["n"]
+                entered["n"] += 1
+                runs.append(message["params"]["name"])
+                if entered["n"] == 2:
+                    both.set()
+            assert release[index].wait(5)
+            payload = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    tool_httpd = ThreadingHTTPServer(("127.0.0.1", 0), ToolHandler)
+    tool_httpd.daemon_threads = True
+    tool_thread = threading.Thread(target=tool_httpd.serve_forever, daemon=True)
+    tool_thread.start()
+    ledger = FakeLedger()
+    proxy = serve_http(
+        "127.0.0.1",
+        0,
+        f"http://127.0.0.1:{tool_httpd.server_address[1]}/mcp",
+        ledger,
+        2.0,
+        pending=store,
+        flusher=flusher,
+    )
+    proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    proxy_thread.start()
+    base = f"http://127.0.0.1:{proxy.server_address[1]}/mcp"
+    results = []
+
+    def post(req_id):
+        resp = requests.post(
+            base,
+            data=json.dumps(_call(req_id, arguments={"city": "Paris"})).encode(),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+        results.append((req_id, resp.status_code, resp.json()))
+
+    callers = [
+        threading.Thread(target=post, args=(1,)),
+        threading.Thread(target=post, args=(2,)),
+    ]
+    for caller in callers:
+        caller.start()
+    try:
+        assert both.wait(3)
+        flusher.start()
+        time.sleep(0.2)
+        assert flusher.paused
+        assert flush_ledger.outcome_calls == 0
+        assert flush_ledger.decisions == []
+        release[0].set()
+        deadline = time.monotonic() + 3
+        while len(results) < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(results) == 1
+        time.sleep(0.35)
+        assert flusher.paused
+        assert flush_ledger.outcome_calls == 0
+        assert len(results) == 1
+        release[1].set()
+        for caller in callers:
+            caller.join(3)
+        assert len(results) == 2
+        assert not flusher.paused
+        deadline = time.monotonic() + 2
+        while flush_ledger.outcome_calls < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        release[0].set()
+        release[1].set()
+        flusher.stop()
+        proxy.shutdown()
+        tool_httpd.shutdown()
+        proxy.server_close()
+        tool_httpd.server_close()
+    assert not flusher.paused
+    assert flush_ledger.outcome_calls == 1
+    assert flush_ledger.decisions == []
+    assert flush_ledger.outcomes[0]["decision_event_hash"] == saved.decision_event_hash
+    assert store.entries() == []
+    assert runs == ["weather", "weather"]
+    assert len(ledger.decisions) == 2
+    assert len(ledger.outcomes) == 2
+    assert {item[0] for item in results} == {1, 2}
+    assert all(item[1] == 200 for item in results)
+    hashes = {item["result_sha256"] for item in ledger.outcomes}
+    assert hashes == {
+        result_sha256(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": "ok"}]},
+            }
+        )
+        for req_id in (1, 2)
+    }
 
 
 def _hash(body: bytes) -> str:
