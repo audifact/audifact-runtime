@@ -41,12 +41,12 @@ def _compare() -> int:
             base_url=config.base_url,
             timeout=config.timeout,
         )
-        link_checker = AudifactOutcomeDecisionCheck(
+        outcome_decision_checker = AudifactOutcomeDecisionCheck(
             api_key=config.api_key,
             base_url=config.base_url,
             timeout=config.timeout,
         )
-        problems = compare_records(records, checker, link_checker)
+        problems = compare_records(records, checker, outcome_decision_checker)
     except ReceiptError as exc:
         print(str(exc), file=sys.stderr)
         return 2

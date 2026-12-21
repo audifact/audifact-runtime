@@ -79,11 +79,13 @@ class FakeLedger:
 
 
 class FakeCheck:
-    def __init__(self, answer=True, link_answer=_MISSING):
+    def __init__(self, answer=True, outcome_decision_answer=_MISSING):
         self.answer = answer
-        self.link_answer = answer if link_answer is _MISSING else link_answer
+        self.outcome_decision_answer = (
+            answer if outcome_decision_answer is _MISSING else outcome_decision_answer
+        )
         self.calls = []
-        self.link_calls = []
+        self.outcome_decision_calls = []
 
     def matches(self, **kwargs):
         self.calls.append(kwargs)
@@ -91,11 +93,11 @@ class FakeCheck:
             raise self.answer
         return self.answer
 
-    def linked(self, **kwargs):
-        self.link_calls.append(kwargs)
-        if isinstance(self.link_answer, Exception):
-            raise self.link_answer
-        return self.link_answer
+    def outcome_decision_matches(self, **kwargs):
+        self.outcome_decision_calls.append(kwargs)
+        if isinstance(self.outcome_decision_answer, Exception):
+            raise self.outcome_decision_answer
+        return self.outcome_decision_answer
 
 
 def _decision_bytes(tool="weather", arguments=None):
@@ -119,7 +121,7 @@ def _remember(store, **overrides):
     return decision_bytes
 
 
-def _pair(store, *, pending=False, outcome_event_hash=OUTCOME, public=PUBLIC, linked=None, arguments=None, result=None, decision=DECISION):
+def _pair(store, *, pending=False, outcome_event_hash=OUTCOME, public=PUBLIC, outcome_decision=None, arguments=None, result=None, decision=DECISION):
     if arguments is None:
         arguments = {"city": "Paris", "password": SECRET}
     if result is None:
@@ -137,7 +139,7 @@ def _pair(store, *, pending=False, outcome_event_hash=OUTCOME, public=PUBLIC, li
         result_sha256=sha256_hex(outcome_bytes),
         outcome_event_hash=outcome_event_hash,
         outcome_pending=pending,
-        linked_decision_event_hash=linked if linked is not None else decision,
+        outcome_decision_event_hash=outcome_decision if outcome_decision is not None else decision,
     )
     return decision_bytes, outcome_bytes
 
@@ -304,7 +306,7 @@ def test_gated_call_stores_canonical_bytes_and_not_the_ledger_body(tmp_path):
     assert row.agent_name == "box"
     assert row.tool_name == "weather"
     assert row.agent_public_key == PUBLIC
-    assert row.linked_decision_event_hash == DECISION
+    assert row.outcome_decision_event_hash == DECISION
     assert ledger.decisions[0]["tool_call_sha256"] == row.tool_call_sha256
     sent = json.dumps(ledger.decisions + ledger.outcomes)
     assert SECRET not in sent
@@ -495,7 +497,7 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
     assert [item["field"] for item in checker.calls] == ["tool_call_sha256", "result_sha256"]
     assert checker.calls[0]["digest"] == sha256_hex(decision_bytes)
     assert checker.calls[1]["digest"] == sha256_hex(outcome_bytes)
-    assert checker.link_calls == [
+    assert checker.outcome_decision_calls == [
         {
             "agent_public_key": PUBLIC,
             "outcome_event_hash": OUTCOME,
@@ -503,7 +505,7 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
         }
     ]
     assert SECRET not in json.dumps(checker.calls)
-    assert SECRET not in json.dumps(checker.link_calls)
+    assert SECRET not in json.dumps(checker.outcome_decision_calls)
 
     tampered = LocalStore(tmp_path / "tampered.sqlite")
     real = _decision_bytes(arguments={"password": SECRET})
@@ -523,7 +525,7 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
     ]
     assert asked.calls[0]["digest"] == sha256_hex(real)
     assert asked.calls[0]["digest"] != "11" * 32
-    assert asked.link_calls == []
+    assert asked.outcome_decision_calls == []
 
     waiting = LocalStore(tmp_path / "waiting.sqlite")
     _pair(waiting, pending=True, outcome_event_hash=None)
@@ -533,7 +535,7 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
         f"an outcome is still waiting to be sent for decision {DECISION}"
     ]
     assert [item["field"] for item in waiting_check.calls] == ["tool_call_sha256"]
-    assert waiting_check.link_calls == []
+    assert waiting_check.outcome_decision_calls == []
     waiting.close()
     monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
     monkeypatch.setenv("AUDIFACT_LOCAL_PATH", str(waiting.path))
@@ -554,19 +556,19 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
         f"an outcome is still waiting to be sent for decision {DECISION}\n"
     )
 
-    linked = LocalStore(tmp_path / "linked.sqlite")
-    _pair(linked, linked=OTHER)
-    local_link = FakeCheck(True)
-    link_problems = compare_records(linked.records(), local_link, local_link)
-    assert f"an outcome is linked to a different decision than {DECISION}" in link_problems
-    assert not any(line.startswith("the ledger links outcome") for line in link_problems)
+    saved = LocalStore(tmp_path / "saved.sqlite")
+    _pair(saved, outcome_decision=OTHER)
+    saved_check = FakeCheck(True)
+    saved_problems = compare_records(saved.records(), saved_check, saved_check)
+    assert f"an outcome is saved with a different decision than {DECISION}" in saved_problems
+    assert not any(line.startswith("the ledger records outcome") for line in saved_problems)
 
     shared = LocalStore(tmp_path / "shared.sqlite")
     _pair(shared, decision=DECISION)
     _pair(shared, decision=OTHER, outcome_event_hash=OUTCOME)
     shared_check = FakeCheck(True)
     shared_problems = compare_records(shared.records(), shared_check, shared_check)
-    assert f"an outcome is linked to a different decision than {OTHER}" in shared_problems
+    assert f"an outcome is saved with a different decision than {OTHER}" in shared_problems
 
 
 def test_compare_ledger_answers(tmp_path):
@@ -577,14 +579,14 @@ def test_compare_ledger_answers(tmp_path):
     assert false_problems == [
         f"the ledger does not match decision {DECISION}",
         f"the ledger does not match outcome {OUTCOME}",
-        f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}",
+        f"the ledger records outcome {OUTCOME} with a different decision than {DECISION}",
     ]
     quiet_check = FakeCheck(None)
     quiet = compare_records(store.records(), quiet_check, quiet_check)
     assert quiet == [
         f"the ledger check did not answer for decision {DECISION}",
         f"the ledger check did not answer for outcome {OUTCOME}",
-        f"the ledger link check did not answer for outcome {OUTCOME}",
+        f"the outcome decision check did not answer for outcome {OUTCOME}",
     ]
     raised_check = FakeCheck(RuntimeError(SECRET))
     raised = compare_records(store.records(), raised_check, raised_check)
@@ -597,7 +599,7 @@ def test_compare_ledger_answers(tmp_path):
     unanswered = compare_records(bare.records(), skipped, skipped)
     assert unanswered == quiet
     assert skipped.calls == []
-    assert skipped.link_calls == []
+    assert skipped.outcome_decision_calls == []
 
 
 def test_hash_check_request_has_only_the_four_fields(monkeypatch):
@@ -684,7 +686,7 @@ def test_outcome_decision_check_request_has_only_the_three_fields(monkeypatch):
         base_url="http://127.0.0.1:9",
         timeout=1,
     )
-    assert checker.linked(
+    assert checker.outcome_decision_matches(
         agent_public_key=PUBLIC,
         outcome_event_hash=OUTCOME,
         decision_event_hash=DECISION,
@@ -712,7 +714,7 @@ def test_outcome_decision_check_request_has_only_the_three_fields(monkeypatch):
         return Denied()
 
     monkeypatch.setattr("audifact_runtime.check.requests.post", refused)
-    assert checker.linked(
+    assert checker.outcome_decision_matches(
         agent_public_key=PUBLIC,
         outcome_event_hash=OUTCOME,
         decision_event_hash=DECISION,
@@ -722,40 +724,40 @@ def test_outcome_decision_check_request_has_only_the_three_fields(monkeypatch):
         raise requests.RequestException(SECRET)
 
     monkeypatch.setattr("audifact_runtime.check.requests.post", down)
-    assert checker.linked(
+    assert checker.outcome_decision_matches(
         agent_public_key=PUBLIC,
         outcome_event_hash=OUTCOME,
         decision_event_hash=DECISION,
     ) is None
 
 
-def test_compare_fails_a_ledger_link_that_does_not_match(tmp_path, monkeypatch):
+def test_compare_fails_when_the_ledger_records_a_different_decision(tmp_path, monkeypatch):
     path = tmp_path / "local.sqlite"
     store = LocalStore(path)
     _pair(store)
-    checker = FakeCheck(True, link_answer=False)
+    checker = FakeCheck(True, outcome_decision_answer=False)
     problems = compare_records(store.records(), checker, checker)
     assert problems == [
-        f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}"
+        f"the ledger records outcome {OUTCOME} with a different decision than {DECISION}"
     ]
-    assert checker.link_calls == [
+    assert checker.outcome_decision_calls == [
         {
             "agent_public_key": PUBLIC,
             "outcome_event_hash": OUTCOME,
             "decision_event_hash": DECISION,
         }
     ]
-    assert SECRET not in json.dumps(checker.link_calls)
-    assert "password" not in json.dumps(checker.link_calls)
+    assert SECRET not in json.dumps(checker.outcome_decision_calls)
+    assert "password" not in json.dumps(checker.outcome_decision_calls)
 
-    quiet_link = FakeCheck(True, link_answer=None)
-    assert compare_records(store.records(), quiet_link, quiet_link) == [
-        f"the ledger link check did not answer for outcome {OUTCOME}"
+    quiet_decision = FakeCheck(True, outcome_decision_answer=None)
+    assert compare_records(store.records(), quiet_decision, quiet_decision) == [
+        f"the outcome decision check did not answer for outcome {OUTCOME}"
     ]
-    raised_link = FakeCheck(True, link_answer=RuntimeError(SECRET))
-    raised_lines = compare_records(store.records(), raised_link, raised_link)
+    raised_decision = FakeCheck(True, outcome_decision_answer=RuntimeError(SECRET))
+    raised_lines = compare_records(store.records(), raised_decision, raised_decision)
     assert raised_lines == [
-        f"the ledger link check did not answer for outcome {OUTCOME}"
+        f"the outcome decision check did not answer for outcome {OUTCOME}"
     ]
     assert SECRET not in "\n".join(raised_lines)
 
@@ -771,12 +773,12 @@ def test_compare_fails_a_ledger_link_that_does_not_match(tmp_path, monkeypatch):
         tool_call_sha256=sha256_hex(decision_bytes),
         result_sha256=None,
         agent_public_key=PUBLIC,
-        linked_decision_event_hash=DECISION,
+        outcome_decision_event_hash=DECISION,
     )
-    no_bytes = FakeCheck(True, link_answer=False)
+    no_bytes = FakeCheck(True, outcome_decision_answer=False)
     no_bytes_lines = compare_records([hash_only], no_bytes, no_bytes)
-    assert no_bytes.link_calls == []
-    assert not any(line.startswith("the ledger links outcome") for line in no_bytes_lines)
+    assert no_bytes.outcome_decision_calls == []
+    assert not any(line.startswith("the ledger records outcome") for line in no_bytes_lines)
 
     store.close()
     monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
@@ -802,15 +804,15 @@ def test_compare_fails_a_ledger_link_that_does_not_match(tmp_path, monkeypatch):
         code = main(["compare"])
     assert code == 1
     assert stdout.getvalue() == (
-        f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}\n"
+        f"the ledger records outcome {OUTCOME} with a different decision than {DECISION}\n"
     )
     assert SECRET not in stdout.getvalue()
     assert SECRET not in stderr.getvalue()
-    link_posts = [post for post in posts if post["url"].endswith("/events/outcome-decision-check")]
+    outcome_decision_posts = [post for post in posts if post["url"].endswith("/events/outcome-decision-check")]
     hash_posts = [post for post in posts if post["url"].endswith("/events/hash-check")]
-    assert len(link_posts) == 1
+    assert len(outcome_decision_posts) == 1
     assert len(hash_posts) == 2
-    assert link_posts[0]["json"] == {
+    assert outcome_decision_posts[0]["json"] == {
         "agent_public_key": PUBLIC,
         "outcome_event_hash": OUTCOME,
         "decision_event_hash": DECISION,
@@ -854,7 +856,7 @@ def test_compare_command_exits_nonzero_and_does_not_upload_bytes(tmp_path, monke
     assert SECRET not in report
     assert SECRET not in stderr.getvalue()
     assert posts
-    assert f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}" in report
+    assert f"the ledger records outcome {OUTCOME} with a different decision than {DECISION}" in report
     for post in posts:
         if post["url"].endswith("/events/outcome-decision-check"):
             assert set(post["json"]) == {
@@ -1048,7 +1050,7 @@ def test_compare_says_a_pending_row_with_no_outcome_is_missing(tmp_path, monkeyp
     assert problems == [
         f"an outcome is missing from the local record for decision {DECISION}"
     ]
-    assert missing_check.link_calls == []
+    assert missing_check.outcome_decision_calls == []
     assert not any("still waiting" in line for line in problems)
 
     monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
@@ -1085,7 +1087,7 @@ def test_compare_reports_a_missing_outcome_that_is_not_pending(tmp_path, monkeyp
     assert problems == [
         f"an outcome is missing from the local record for decision {DECISION}"
     ]
-    assert missing_check.link_calls == []
+    assert missing_check.outcome_decision_calls == []
 
     monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
     monkeypatch.setenv("AUDIFACT_LOCAL_PATH", str(path))
@@ -1142,7 +1144,7 @@ def test_compare_reports_a_row_it_cannot_read(tmp_path):
     assert DECISION in asked
     assert OTHER not in asked
     assert "" not in asked
-    assert [item["outcome_event_hash"] for item in checker.link_calls] == [OUTCOME]
+    assert [item["outcome_event_hash"] for item in checker.outcome_decision_calls] == [OUTCOME]
     assert any(isinstance(row, UnreadableLocalRow) and row.name == OTHER for row in rows)
 
 

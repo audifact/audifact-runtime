@@ -1,8 +1,8 @@
 """Compare the local second record with itself and with the ledger.
 
 Nothing in the local rows is uploaded. The ledger is asked for a yes or
-no on each stored hash, and for whether each saved outcome is linked to
-that row's decision.
+no on each stored hash, and for whether each saved outcome is recorded
+with that row's decision.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ class HashChecker(Protocol):
 
 
 class OutcomeDecisionChecker(Protocol):
-    def linked(
+    def outcome_decision_matches(
         self,
         *,
         agent_public_key: str,
@@ -39,7 +39,7 @@ class OutcomeDecisionChecker(Protocol):
 def compare_records(
     records: list[LocalRecord | UnreadableLocalRow],
     checker: HashChecker,
-    link_checker: OutcomeDecisionChecker,
+    outcome_decision_checker: OutcomeDecisionChecker,
 ) -> list[str]:
     """Lines that do not line up. An empty list means the record lines up."""
     problems: list[str] = []
@@ -72,17 +72,17 @@ def compare_records(
                 f"an outcome is still waiting to be sent for decision {decision}"
             )
         if (
-            record.linked_decision_event_hash
-            and record.linked_decision_event_hash != decision
+            record.outcome_decision_event_hash
+            and record.outcome_decision_event_hash != decision
         ):
             problems.append(
-                f"an outcome is linked to a different decision than {decision}"
+                f"an outcome is saved with a different decision than {decision}"
             )
         if record.outcome_event_hash:
             owner = outcome_owners.get(record.outcome_event_hash)
             if owner is not None and owner != decision:
                 problems.append(
-                    f"an outcome is linked to a different decision than {decision}"
+                    f"an outcome is saved with a different decision than {decision}"
                 )
             else:
                 outcome_owners[record.outcome_event_hash] = decision
@@ -106,7 +106,7 @@ def compare_records(
                     f"the ledger check did not answer for outcome {record.outcome_event_hash}"
                 )
                 problems.append(
-                    f"the ledger link check did not answer for outcome {record.outcome_event_hash}"
+                    f"the outcome decision check did not answer for outcome {record.outcome_event_hash}"
                 )
             else:
                 _ask(
@@ -118,9 +118,9 @@ def compare_records(
                     digest=outcome_digest,
                     label=f"outcome {record.outcome_event_hash}",
                 )
-                _ask_link(
+                _ask_outcome_decision(
                     problems,
-                    link_checker,
+                    outcome_decision_checker,
                     agent_public_key=public_key,
                     outcome_event_hash=record.outcome_event_hash,
                     decision_event_hash=decision,
@@ -155,7 +155,7 @@ def _ask(
     problems.append(f"the ledger check did not answer for {label}")
 
 
-def _ask_link(
+def _ask_outcome_decision(
     problems: list[str],
     checker: OutcomeDecisionChecker,
     *,
@@ -164,7 +164,7 @@ def _ask_link(
     decision_event_hash: str,
 ) -> None:
     try:
-        answer = checker.linked(
+        answer = checker.outcome_decision_matches(
             agent_public_key=agent_public_key,
             outcome_event_hash=outcome_event_hash,
             decision_event_hash=decision_event_hash,
@@ -175,9 +175,9 @@ def _ask_link(
         return
     if answer is False:
         problems.append(
-            f"the ledger links outcome {outcome_event_hash} to a different decision than {decision_event_hash}"
+            f"the ledger records outcome {outcome_event_hash} with a different decision than {decision_event_hash}"
         )
         return
     problems.append(
-        f"the ledger link check did not answer for outcome {outcome_event_hash}"
+        f"the outcome decision check did not answer for outcome {outcome_event_hash}"
     )

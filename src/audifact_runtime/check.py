@@ -84,7 +84,7 @@ class AudifactOutcomeDecisionCheck:
         self._url = base_url.rstrip("/") + "/events/outcome-decision-check"
         self._timeout = timeout
 
-    def linked(
+    def outcome_decision_matches(
         self,
         *,
         agent_public_key: str,

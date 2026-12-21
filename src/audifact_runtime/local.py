@@ -55,7 +55,7 @@ class LocalRecord:
     tool_call_sha256: str
     result_sha256: str | None
     agent_public_key: str | None
-    linked_decision_event_hash: str | None
+    outcome_decision_event_hash: str | None
 
 
 def default_local_path() -> Path:
@@ -98,7 +98,7 @@ class LocalStore:
                 SELECT rowid, decision_event_hash, outcome_event_hash, outcome_pending,
                        agent_name, tool_name, decision_bytes, outcome_bytes,
                        tool_call_sha256, result_sha256, agent_public_key,
-                       linked_decision_event_hash
+                       outcome_decision_event_hash
                 FROM local_records
                 ORDER BY decision_event_hash
                 """
@@ -131,7 +131,7 @@ class LocalStore:
                         decision_event_hash, outcome_event_hash, outcome_pending,
                         agent_name, tool_name, decision_bytes, outcome_bytes,
                         tool_call_sha256, result_sha256, agent_public_key,
-                        linked_decision_event_hash
+                        outcome_decision_event_hash
                     ) VALUES (?, NULL, 1, ?, ?, ?, NULL, ?, NULL, ?, NULL)
                     """,
                     (
@@ -169,7 +169,7 @@ class LocalStore:
         result_sha256: str,
         outcome_event_hash: str | None,
         outcome_pending: bool,
-        linked_decision_event_hash: str,
+        outcome_decision_event_hash: str,
     ) -> None:
         """Save the outcome bytes on the decision row. Insert the row if it is missing."""
 
@@ -185,7 +185,7 @@ class LocalStore:
                         decision_event_hash, outcome_event_hash, outcome_pending,
                         agent_name, tool_name, decision_bytes, outcome_bytes,
                         tool_call_sha256, result_sha256, agent_public_key,
-                        linked_decision_event_hash
+                        outcome_decision_event_hash
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
@@ -199,7 +199,7 @@ class LocalStore:
                         tool_call_sha256,
                         result_sha256,
                         agent_public_key,
-                        linked_decision_event_hash,
+                        outcome_decision_event_hash,
                     ),
                 )
                 return
@@ -210,7 +210,7 @@ class LocalStore:
                     outcome_pending = ?,
                     outcome_bytes = ?,
                     result_sha256 = ?,
-                    linked_decision_event_hash = ?,
+                    outcome_decision_event_hash = ?,
                     agent_public_key = COALESCE(agent_public_key, ?)
                 WHERE decision_event_hash = ?
                 """,
@@ -219,7 +219,7 @@ class LocalStore:
                     1 if outcome_pending else 0,
                     outcome_bytes,
                     result_sha256,
-                    linked_decision_event_hash,
+                    outcome_decision_event_hash,
                     agent_public_key,
                     decision_event_hash,
                 ),
@@ -421,7 +421,7 @@ class LocalStore:
                 tool_call_sha256 TEXT NOT NULL,
                 result_sha256 TEXT,
                 agent_public_key TEXT,
-                linked_decision_event_hash TEXT
+                outcome_decision_event_hash TEXT
             )
             """
         )
@@ -488,7 +488,7 @@ def _parse_row(row: Any) -> LocalRecord | None:
             tool_hash,
             result_hash,
             public_key,
-            linked,
+            outcome_decision,
         ) = row
     except (TypeError, ValueError):
         return None
@@ -506,7 +506,7 @@ def _parse_row(row: Any) -> LocalRecord | None:
         return None
     if public_key is not None and not isinstance(public_key, str):
         return None
-    if linked is not None and not isinstance(linked, str):
+    if outcome_decision is not None and not isinstance(outcome_decision, str):
         return None
     return LocalRecord(
         decision_event_hash=decision,
@@ -519,5 +519,5 @@ def _parse_row(row: Any) -> LocalRecord | None:
         tool_call_sha256=tool_hash,
         result_sha256=result_hash or None,
         agent_public_key=public_key or None,
-        linked_decision_event_hash=linked or None,
+        outcome_decision_event_hash=outcome_decision or None,
     )

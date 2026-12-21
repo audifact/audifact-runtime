@@ -600,7 +600,7 @@ def _remember_outcome(
         return
     try:
         fields["outcome_bytes"] = canonical_json_bytes(outcome_payload)
-        fields["linked_decision_event_hash"] = fields["decision_event_hash"]
+        fields["outcome_decision_event_hash"] = fields["decision_event_hash"]
         local.remember_outcome(**fields)
     except (LocalFileError, TypeError):
         print(missing_record_log(), file=sys.stderr)
