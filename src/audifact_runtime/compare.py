@@ -25,7 +25,7 @@ class HashChecker(Protocol):
         """True, false, or None when the check did not answer."""
 
 
-class LinkChecker(Protocol):
+class OutcomeDecisionChecker(Protocol):
     def linked(
         self,
         *,
@@ -39,7 +39,7 @@ class LinkChecker(Protocol):
 def compare_records(
     records: list[LocalRecord | UnreadableLocalRow],
     checker: HashChecker,
-    link_checker: LinkChecker,
+    link_checker: OutcomeDecisionChecker,
 ) -> list[str]:
     """Lines that do not line up. An empty list means the record lines up."""
     problems: list[str] = []
@@ -157,7 +157,7 @@ def _ask(
 
 def _ask_link(
     problems: list[str],
-    checker: LinkChecker,
+    checker: OutcomeDecisionChecker,
     *,
     agent_public_key: str,
     outcome_event_hash: str,

@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from audifact_runtime.check import AudifactHashCheck, AudifactLinkCheck
+from audifact_runtime.check import AudifactHashCheck, AudifactOutcomeDecisionCheck
 from audifact_runtime.compare import compare_records
 from audifact_runtime.errors import ReceiptError
 from audifact_runtime.gate import PendingFlusher
@@ -41,7 +41,7 @@ def _compare() -> int:
             base_url=config.base_url,
             timeout=config.timeout,
         )
-        link_checker = AudifactLinkCheck(
+        link_checker = AudifactOutcomeDecisionCheck(
             api_key=config.api_key,
             base_url=config.base_url,
             timeout=config.timeout,

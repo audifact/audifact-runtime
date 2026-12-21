@@ -16,7 +16,7 @@ from pathlib import Path
 import requests
 
 from audifact_runtime.__main__ import main
-from audifact_runtime.check import AudifactHashCheck, AudifactLinkCheck
+from audifact_runtime.check import AudifactHashCheck, AudifactOutcomeDecisionCheck
 from audifact_runtime.compare import compare_records
 from audifact_runtime.errors import ReceiptError
 from audifact_runtime.gate import OUTCOME_ERROR, flush_pending, gate_tool_call
@@ -663,7 +663,7 @@ def test_hash_check_request_has_only_the_four_fields(monkeypatch):
     ) is None
 
 
-def test_link_check_request_has_only_the_three_fields(monkeypatch):
+def test_outcome_decision_check_request_has_only_the_three_fields(monkeypatch):
     seen = {}
 
     class Resp:
@@ -679,7 +679,7 @@ def test_link_check_request_has_only_the_three_fields(monkeypatch):
         return Resp()
 
     monkeypatch.setattr("audifact_runtime.check.requests.post", fake_post)
-    checker = AudifactLinkCheck(
+    checker = AudifactOutcomeDecisionCheck(
         api_key="org-key",
         base_url="http://127.0.0.1:9",
         timeout=1,
@@ -689,7 +689,7 @@ def test_link_check_request_has_only_the_three_fields(monkeypatch):
         outcome_event_hash=OUTCOME,
         decision_event_hash=DECISION,
     ) is True
-    assert seen["url"] == "http://127.0.0.1:9/events/link-check"
+    assert seen["url"] == "http://127.0.0.1:9/events/outcome-decision-check"
     assert set(seen["json"]) == {
         "agent_public_key",
         "outcome_event_hash",
@@ -791,7 +791,7 @@ def test_compare_fails_a_ledger_link_that_does_not_match(tmp_path, monkeypatch):
             status_code = 200
 
             def json(self):
-                return not str(url).endswith("/events/link-check")
+                return not str(url).endswith("/events/outcome-decision-check")
 
         return Resp()
 
@@ -806,7 +806,7 @@ def test_compare_fails_a_ledger_link_that_does_not_match(tmp_path, monkeypatch):
     )
     assert SECRET not in stdout.getvalue()
     assert SECRET not in stderr.getvalue()
-    link_posts = [post for post in posts if post["url"].endswith("/events/link-check")]
+    link_posts = [post for post in posts if post["url"].endswith("/events/outcome-decision-check")]
     hash_posts = [post for post in posts if post["url"].endswith("/events/hash-check")]
     assert len(link_posts) == 1
     assert len(hash_posts) == 2
@@ -856,7 +856,7 @@ def test_compare_command_exits_nonzero_and_does_not_upload_bytes(tmp_path, monke
     assert posts
     assert f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}" in report
     for post in posts:
-        if post["url"].endswith("/events/link-check"):
+        if post["url"].endswith("/events/outcome-decision-check"):
             assert set(post["json"]) == {
                 "agent_public_key",
                 "outcome_event_hash",

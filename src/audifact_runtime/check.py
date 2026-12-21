@@ -1,9 +1,9 @@
 """Ask Audifact two yes-or-no questions.
 
 A hash check sends the org API key, the agent public key, the event
-hash, the field name, and the hash. A link check sends the org API key,
-the agent public key, the outcome event hash, and the decision event
-hash. Canonical bytes are not sent.
+hash, the field name, and the hash. An outcome decision check sends
+the org API key, the agent public key, the outcome event hash, and
+the decision event hash. Canonical bytes are not sent.
 """
 
 from __future__ import annotations
@@ -76,12 +76,12 @@ def request_body(
     }
 
 
-class AudifactLinkCheck:
-    """POST /events/link-check. A true or false answer, or no answer."""
+class AudifactOutcomeDecisionCheck:
+    """POST /events/outcome-decision-check. A true or false answer, or no answer."""
 
     def __init__(self, *, api_key: str, base_url: str, timeout: float):
         self._api_key = api_key
-        self._url = base_url.rstrip("/") + "/events/link-check"
+        self._url = base_url.rstrip("/") + "/events/outcome-decision-check"
         self._timeout = timeout
 
     def linked(
@@ -92,7 +92,7 @@ class AudifactLinkCheck:
         decision_event_hash: str,
     ) -> bool | None:
         """True, false, or None when Audifact did not answer."""
-        body = link_request_body(
+        body = outcome_decision_request_body(
             agent_public_key=agent_public_key,
             outcome_event_hash=outcome_event_hash,
             decision_event_hash=decision_event_hash,
@@ -121,13 +121,13 @@ class AudifactLinkCheck:
         return None
 
 
-def link_request_body(
+def outcome_decision_request_body(
     *,
     agent_public_key: str,
     outcome_event_hash: str,
     decision_event_hash: str,
 ) -> dict[str, Any]:
-    """The only JSON a link check sends."""
+    """The only JSON an outcome decision check sends."""
     return {
         "agent_public_key": agent_public_key,
         "outcome_event_hash": outcome_event_hash,
