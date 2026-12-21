@@ -477,7 +477,7 @@ def test_a_missing_local_row_does_not_keep_the_pending_outcome(tmp_path):
     assert missing_record_log() not in stderr.getvalue()
 
 
-def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path):
+def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path, monkeypatch):
     store = LocalStore(tmp_path / "local.sqlite")
     decision_bytes, outcome_bytes = _pair(store)
     checker = FakeCheck(True)
@@ -502,7 +502,7 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
     problems = compare_records(tampered.records(), asked)
     assert problems == [
         f"local content no longer matches its stored hash for decision {DECISION}",
-        f"an outcome is still waiting to be sent for decision {DECISION}",
+        f"an outcome is missing from the local record for decision {DECISION}",
     ]
     assert asked.calls[0]["digest"] == sha256_hex(real)
     assert asked.calls[0]["digest"] != "11" * 32
@@ -515,6 +515,25 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
         f"an outcome is still waiting to be sent for decision {DECISION}"
     ]
     assert [item["field"] for item in waiting_check.calls] == ["tool_call_sha256"]
+    waiting.close()
+    monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
+    monkeypatch.setenv("AUDIFACT_LOCAL_PATH", str(waiting.path))
+    monkeypatch.setenv("AUDIFACT_BASE_URL", "http://127.0.0.1:9")
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return True
+
+    monkeypatch.setattr("audifact_runtime.check.requests.post", lambda *args, **kwargs: Resp())
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        code = main(["compare"])
+    assert code == 1
+    assert stdout.getvalue() == (
+        f"an outcome is still waiting to be sent for decision {DECISION}\n"
+    )
 
     linked = LocalStore(tmp_path / "linked.sqlite")
     _pair(linked, linked=OTHER)
@@ -810,6 +829,41 @@ def test_decision_stays_pending_until_the_outcome_is_saved(tmp_path, monkeypatch
     assert isinstance(saved, LocalRecord)
     assert saved.outcome_pending is False
     assert saved.outcome_bytes is not None
+
+
+def test_compare_says_a_pending_row_with_no_outcome_is_missing(tmp_path, monkeypatch):
+    path = tmp_path / "local.sqlite"
+    store = LocalStore(path)
+    _remember(store)
+    row = store.records()[0]
+    assert isinstance(row, LocalRecord)
+    assert row.outcome_pending is True
+    assert row.outcome_bytes is None
+    store.close()
+    problems = compare_records(LocalStore(path).records(), FakeCheck(True))
+    assert problems == [
+        f"an outcome is missing from the local record for decision {DECISION}"
+    ]
+    assert not any("still waiting" in line for line in problems)
+
+    monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
+    monkeypatch.setenv("AUDIFACT_LOCAL_PATH", str(path))
+    monkeypatch.setenv("AUDIFACT_BASE_URL", "http://127.0.0.1:9")
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return True
+
+    monkeypatch.setattr("audifact_runtime.check.requests.post", lambda *args, **kwargs: Resp())
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        code = main(["compare"])
+    assert code == 1
+    report = stdout.getvalue()
+    assert report == f"an outcome is missing from the local record for decision {DECISION}\n"
+    assert "still waiting" not in report
 
 
 def test_compare_reports_a_missing_outcome_that_is_not_pending(tmp_path, monkeypatch):

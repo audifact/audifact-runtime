@@ -50,7 +50,7 @@ def compare_records(
             problems.append(
                 f"local content no longer matches its stored hash for decision {decision}"
             )
-        if record.outcome_bytes is None and not record.outcome_pending:
+        if record.outcome_bytes is None:
             problems.append(
                 f"an outcome is missing from the local record for decision {decision}"
             )
