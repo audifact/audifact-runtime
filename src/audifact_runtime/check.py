@@ -1,7 +1,9 @@
-"""Ask Audifact whether one local hash matches the ledger.
+"""Ask Audifact two yes-or-no questions.
 
-The request is the org API key, the agent public key, the event hash,
-the field name, and the hash. Canonical bytes are not sent.
+A hash check sends the org API key, the agent public key, the event
+hash, the field name, and the hash. A link check sends the org API key,
+the agent public key, the outcome event hash, and the decision event
+hash. Canonical bytes are not sent.
 """
 
 from __future__ import annotations
@@ -65,10 +67,69 @@ def request_body(
     field: str,
     digest: str,
 ) -> dict[str, Any]:
-    """The only JSON this check sends."""
+    """The only JSON a hash check sends."""
     return {
         "agent_public_key": agent_public_key,
         "event_hash": event_hash,
         "field": field,
         "hash": digest,
+    }
+
+
+class AudifactLinkCheck:
+    """POST /events/link-check. A true or false answer, or no answer."""
+
+    def __init__(self, *, api_key: str, base_url: str, timeout: float):
+        self._api_key = api_key
+        self._url = base_url.rstrip("/") + "/events/link-check"
+        self._timeout = timeout
+
+    def linked(
+        self,
+        *,
+        agent_public_key: str,
+        outcome_event_hash: str,
+        decision_event_hash: str,
+    ) -> bool | None:
+        """True, false, or None when Audifact did not answer."""
+        body = link_request_body(
+            agent_public_key=agent_public_key,
+            outcome_event_hash=outcome_event_hash,
+            decision_event_hash=decision_event_hash,
+        )
+        try:
+            response = requests.post(
+                self._url,
+                json=body,
+                headers={
+                    "Accept": "application/json",
+                    "X-API-Key": self._api_key,
+                },
+                timeout=self._timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException:
+            return None
+        if response.status_code != 200:
+            return None
+        try:
+            answer = response.json()
+        except ValueError:
+            return None
+        if answer is True or answer is False:
+            return answer
+        return None
+
+
+def link_request_body(
+    *,
+    agent_public_key: str,
+    outcome_event_hash: str,
+    decision_event_hash: str,
+) -> dict[str, Any]:
+    """The only JSON a link check sends."""
+    return {
+        "agent_public_key": agent_public_key,
+        "outcome_event_hash": outcome_event_hash,
+        "decision_event_hash": decision_event_hash,
     }

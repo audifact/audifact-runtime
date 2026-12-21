@@ -16,7 +16,7 @@ from pathlib import Path
 import requests
 
 from audifact_runtime.__main__ import main
-from audifact_runtime.check import AudifactHashCheck
+from audifact_runtime.check import AudifactHashCheck, AudifactLinkCheck
 from audifact_runtime.compare import compare_records
 from audifact_runtime.errors import ReceiptError
 from audifact_runtime.gate import OUTCOME_ERROR, flush_pending, gate_tool_call
@@ -38,6 +38,7 @@ OUTCOME = "cd" * 32
 OTHER = "ef" * 32
 PUBLIC = "agent-public-key"
 SECRET = "SUPERSECRETARG"
+_MISSING = object()
 
 
 class FakeLedger:
@@ -78,15 +79,23 @@ class FakeLedger:
 
 
 class FakeCheck:
-    def __init__(self, answer=True):
+    def __init__(self, answer=True, link_answer=_MISSING):
         self.answer = answer
+        self.link_answer = answer if link_answer is _MISSING else link_answer
         self.calls = []
+        self.link_calls = []
 
     def matches(self, **kwargs):
         self.calls.append(kwargs)
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
+
+    def linked(self, **kwargs):
+        self.link_calls.append(kwargs)
+        if isinstance(self.link_answer, Exception):
+            raise self.link_answer
+        return self.link_answer
 
 
 def _decision_bytes(tool="weather", arguments=None):
@@ -481,12 +490,20 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
     store = LocalStore(tmp_path / "local.sqlite")
     decision_bytes, outcome_bytes = _pair(store)
     checker = FakeCheck(True)
-    assert compare_records(store.records(), checker) == []
+    assert compare_records(store.records(), checker, checker) == []
     assert [item["event_hash"] for item in checker.calls] == [DECISION, OUTCOME]
     assert [item["field"] for item in checker.calls] == ["tool_call_sha256", "result_sha256"]
     assert checker.calls[0]["digest"] == sha256_hex(decision_bytes)
     assert checker.calls[1]["digest"] == sha256_hex(outcome_bytes)
+    assert checker.link_calls == [
+        {
+            "agent_public_key": PUBLIC,
+            "outcome_event_hash": OUTCOME,
+            "decision_event_hash": DECISION,
+        }
+    ]
     assert SECRET not in json.dumps(checker.calls)
+    assert SECRET not in json.dumps(checker.link_calls)
 
     tampered = LocalStore(tmp_path / "tampered.sqlite")
     real = _decision_bytes(arguments={"password": SECRET})
@@ -499,22 +516,24 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
         tool_call_sha256="11" * 32,
     )
     asked = FakeCheck(True)
-    problems = compare_records(tampered.records(), asked)
+    problems = compare_records(tampered.records(), asked, asked)
     assert problems == [
         f"local content no longer matches its stored hash for decision {DECISION}",
         f"an outcome is missing from the local record for decision {DECISION}",
     ]
     assert asked.calls[0]["digest"] == sha256_hex(real)
     assert asked.calls[0]["digest"] != "11" * 32
+    assert asked.link_calls == []
 
     waiting = LocalStore(tmp_path / "waiting.sqlite")
     _pair(waiting, pending=True, outcome_event_hash=None)
     waiting_check = FakeCheck(True)
-    waiting_problems = compare_records(waiting.records(), waiting_check)
+    waiting_problems = compare_records(waiting.records(), waiting_check, waiting_check)
     assert waiting_problems == [
         f"an outcome is still waiting to be sent for decision {DECISION}"
     ]
     assert [item["field"] for item in waiting_check.calls] == ["tool_call_sha256"]
+    assert waiting_check.link_calls == []
     waiting.close()
     monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
     monkeypatch.setenv("AUDIFACT_LOCAL_PATH", str(waiting.path))
@@ -537,39 +556,48 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
 
     linked = LocalStore(tmp_path / "linked.sqlite")
     _pair(linked, linked=OTHER)
-    link_problems = compare_records(linked.records(), FakeCheck(True))
+    local_link = FakeCheck(True)
+    link_problems = compare_records(linked.records(), local_link, local_link)
     assert f"an outcome is linked to a different decision than {DECISION}" in link_problems
+    assert not any(line.startswith("the ledger links outcome") for line in link_problems)
 
     shared = LocalStore(tmp_path / "shared.sqlite")
     _pair(shared, decision=DECISION)
     _pair(shared, decision=OTHER, outcome_event_hash=OUTCOME)
-    shared_problems = compare_records(shared.records(), FakeCheck(True))
+    shared_check = FakeCheck(True)
+    shared_problems = compare_records(shared.records(), shared_check, shared_check)
     assert f"an outcome is linked to a different decision than {OTHER}" in shared_problems
 
 
 def test_compare_ledger_answers(tmp_path):
     store = LocalStore(tmp_path / "local.sqlite")
     _pair(store)
-    false_problems = compare_records(store.records(), FakeCheck(False))
+    false_check = FakeCheck(False)
+    false_problems = compare_records(store.records(), false_check, false_check)
     assert false_problems == [
         f"the ledger does not match decision {DECISION}",
         f"the ledger does not match outcome {OUTCOME}",
+        f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}",
     ]
-    quiet = compare_records(store.records(), FakeCheck(None))
+    quiet_check = FakeCheck(None)
+    quiet = compare_records(store.records(), quiet_check, quiet_check)
     assert quiet == [
         f"the ledger check did not answer for decision {DECISION}",
         f"the ledger check did not answer for outcome {OUTCOME}",
+        f"the ledger link check did not answer for outcome {OUTCOME}",
     ]
-    raised = compare_records(store.records(), FakeCheck(RuntimeError(SECRET)))
+    raised_check = FakeCheck(RuntimeError(SECRET))
+    raised = compare_records(store.records(), raised_check, raised_check)
     assert raised == quiet
     assert SECRET not in "\n".join(raised)
 
     bare = LocalStore(tmp_path / "bare.sqlite")
     _pair(bare, public=None)
     skipped = FakeCheck(True)
-    unanswered = compare_records(bare.records(), skipped)
+    unanswered = compare_records(bare.records(), skipped, skipped)
     assert unanswered == quiet
     assert skipped.calls == []
+    assert skipped.link_calls == []
 
 
 def test_hash_check_request_has_only_the_four_fields(monkeypatch):
@@ -635,6 +663,164 @@ def test_hash_check_request_has_only_the_four_fields(monkeypatch):
     ) is None
 
 
+def test_link_check_request_has_only_the_three_fields(monkeypatch):
+    seen = {}
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return True
+
+    def fake_post(url, json=None, **kwargs):  # noqa: A002
+        seen["url"] = url
+        seen["json"] = json
+        seen["headers"] = kwargs.get("headers") or {}
+        return Resp()
+
+    monkeypatch.setattr("audifact_runtime.check.requests.post", fake_post)
+    checker = AudifactLinkCheck(
+        api_key="org-key",
+        base_url="http://127.0.0.1:9",
+        timeout=1,
+    )
+    assert checker.linked(
+        agent_public_key=PUBLIC,
+        outcome_event_hash=OUTCOME,
+        decision_event_hash=DECISION,
+    ) is True
+    assert seen["url"] == "http://127.0.0.1:9/events/link-check"
+    assert set(seen["json"]) == {
+        "agent_public_key",
+        "outcome_event_hash",
+        "decision_event_hash",
+    }
+    assert "field" not in seen["json"]
+    assert "hash" not in seen["json"]
+    assert "agent_private_key" not in seen["json"]
+    assert seen["headers"]["X-API-Key"] == "org-key"
+    assert "X-Signature" not in seen["headers"]
+    assert SECRET not in json.dumps(seen["json"])
+
+    def refused(url, json=None, **kwargs):  # noqa: A002
+        class Denied:
+            status_code = 429
+
+            def json(self):
+                return {"decision_event_hash": OTHER, "secret": SECRET}
+
+        return Denied()
+
+    monkeypatch.setattr("audifact_runtime.check.requests.post", refused)
+    assert checker.linked(
+        agent_public_key=PUBLIC,
+        outcome_event_hash=OUTCOME,
+        decision_event_hash=DECISION,
+    ) is None
+
+    def down(*_args, **_kwargs):
+        raise requests.RequestException(SECRET)
+
+    monkeypatch.setattr("audifact_runtime.check.requests.post", down)
+    assert checker.linked(
+        agent_public_key=PUBLIC,
+        outcome_event_hash=OUTCOME,
+        decision_event_hash=DECISION,
+    ) is None
+
+
+def test_compare_fails_a_ledger_link_that_does_not_match(tmp_path, monkeypatch):
+    path = tmp_path / "local.sqlite"
+    store = LocalStore(path)
+    _pair(store)
+    checker = FakeCheck(True, link_answer=False)
+    problems = compare_records(store.records(), checker, checker)
+    assert problems == [
+        f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}"
+    ]
+    assert checker.link_calls == [
+        {
+            "agent_public_key": PUBLIC,
+            "outcome_event_hash": OUTCOME,
+            "decision_event_hash": DECISION,
+        }
+    ]
+    assert SECRET not in json.dumps(checker.link_calls)
+    assert "password" not in json.dumps(checker.link_calls)
+
+    quiet_link = FakeCheck(True, link_answer=None)
+    assert compare_records(store.records(), quiet_link, quiet_link) == [
+        f"the ledger link check did not answer for outcome {OUTCOME}"
+    ]
+    raised_link = FakeCheck(True, link_answer=RuntimeError(SECRET))
+    raised_lines = compare_records(store.records(), raised_link, raised_link)
+    assert raised_lines == [
+        f"the ledger link check did not answer for outcome {OUTCOME}"
+    ]
+    assert SECRET not in "\n".join(raised_lines)
+
+    decision_bytes = _decision_bytes()
+    hash_only = LocalRecord(
+        decision_event_hash=DECISION,
+        outcome_event_hash=OUTCOME,
+        outcome_pending=True,
+        agent_name="audifact-runtime",
+        tool_name="weather",
+        decision_bytes=decision_bytes,
+        outcome_bytes=None,
+        tool_call_sha256=sha256_hex(decision_bytes),
+        result_sha256=None,
+        agent_public_key=PUBLIC,
+        linked_decision_event_hash=DECISION,
+    )
+    no_bytes = FakeCheck(True, link_answer=False)
+    no_bytes_lines = compare_records([hash_only], no_bytes, no_bytes)
+    assert no_bytes.link_calls == []
+    assert not any(line.startswith("the ledger links outcome") for line in no_bytes_lines)
+
+    store.close()
+    monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
+    monkeypatch.setenv("AUDIFACT_LOCAL_PATH", str(path))
+    monkeypatch.setenv("AUDIFACT_BASE_URL", "http://127.0.0.1:9")
+    posts = []
+
+    def fake_post(url, json=None, **kwargs):  # noqa: A002
+        posts.append({"url": url, "json": json, "headers": kwargs.get("headers") or {}})
+
+        class Resp:
+            status_code = 200
+
+            def json(self):
+                return not str(url).endswith("/events/link-check")
+
+        return Resp()
+
+    monkeypatch.setattr("audifact_runtime.check.requests.post", fake_post)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        code = main(["compare"])
+    assert code == 1
+    assert stdout.getvalue() == (
+        f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}\n"
+    )
+    assert SECRET not in stdout.getvalue()
+    assert SECRET not in stderr.getvalue()
+    link_posts = [post for post in posts if post["url"].endswith("/events/link-check")]
+    hash_posts = [post for post in posts if post["url"].endswith("/events/hash-check")]
+    assert len(link_posts) == 1
+    assert len(hash_posts) == 2
+    assert link_posts[0]["json"] == {
+        "agent_public_key": PUBLIC,
+        "outcome_event_hash": OUTCOME,
+        "decision_event_hash": DECISION,
+    }
+    dumped = json.dumps(posts)
+    assert SECRET not in dumped
+    assert "Paris" not in dumped
+    assert "password" not in dumped
+
+
 def test_compare_command_exits_nonzero_and_does_not_upload_bytes(tmp_path, monkeypatch):
     path = tmp_path / "local.sqlite"
     monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
@@ -668,10 +854,27 @@ def test_compare_command_exits_nonzero_and_does_not_upload_bytes(tmp_path, monke
     assert SECRET not in report
     assert SECRET not in stderr.getvalue()
     assert posts
+    assert f"the ledger links outcome {OUTCOME} to a different decision than {DECISION}" in report
     for post in posts:
-        assert set(post["json"]) == {"agent_public_key", "event_hash", "field", "hash"}
-        assert SECRET not in json.dumps(post["json"])
+        if post["url"].endswith("/events/link-check"):
+            assert set(post["json"]) == {
+                "agent_public_key",
+                "outcome_event_hash",
+                "decision_event_hash",
+            }
+        else:
+            assert post["url"].endswith("/events/hash-check")
+            assert set(post["json"]) == {
+                "agent_public_key",
+                "event_hash",
+                "field",
+                "hash",
+            }
+        dumped = json.dumps(post["json"])
+        assert SECRET not in dumped
+        assert "password" not in dumped
         assert post["headers"].get("X-API-Key") == "org-key"
+        assert "X-Signature" not in post["headers"]
 
     posts.clear()
 
@@ -840,10 +1043,12 @@ def test_compare_says_a_pending_row_with_no_outcome_is_missing(tmp_path, monkeyp
     assert row.outcome_pending is True
     assert row.outcome_bytes is None
     store.close()
-    problems = compare_records(LocalStore(path).records(), FakeCheck(True))
+    missing_check = FakeCheck(True)
+    problems = compare_records(LocalStore(path).records(), missing_check, missing_check)
     assert problems == [
         f"an outcome is missing from the local record for decision {DECISION}"
     ]
+    assert missing_check.link_calls == []
     assert not any("still waiting" in line for line in problems)
 
     monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
@@ -875,10 +1080,12 @@ def test_compare_reports_a_missing_outcome_that_is_not_pending(tmp_path, monkeyp
     conn.execute("UPDATE local_records SET outcome_pending = 0")
     conn.commit()
     conn.close()
-    problems = compare_records(LocalStore(path).records(), FakeCheck(True))
+    missing_check = FakeCheck(True)
+    problems = compare_records(LocalStore(path).records(), missing_check, missing_check)
     assert problems == [
         f"an outcome is missing from the local record for decision {DECISION}"
     ]
+    assert missing_check.link_calls == []
 
     monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
     monkeypatch.setenv("AUDIFACT_LOCAL_PATH", str(path))
@@ -924,7 +1131,7 @@ def test_compare_reports_a_row_it_cannot_read(tmp_path):
     conn.close()
     rows = LocalStore(path).records()
     checker = FakeCheck(True)
-    problems = compare_records(rows, checker)
+    problems = compare_records(rows, checker, checker)
     assert f"the local row {OTHER} could not be read" in problems
     assert any(
         line.startswith("the local row row ") and line.endswith(" could not be read")
@@ -935,6 +1142,7 @@ def test_compare_reports_a_row_it_cannot_read(tmp_path):
     assert DECISION in asked
     assert OTHER not in asked
     assert "" not in asked
+    assert [item["outcome_event_hash"] for item in checker.link_calls] == [OUTCOME]
     assert any(isinstance(row, UnreadableLocalRow) and row.name == OTHER for row in rows)
 
 

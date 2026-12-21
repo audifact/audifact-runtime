@@ -1,7 +1,8 @@
 """Compare the local second record with itself and with the ledger.
 
-Nothing in the local rows is uploaded. The ledger is asked only for a
-yes or no on each stored event hash.
+Nothing in the local rows is uploaded. The ledger is asked for a yes or
+no on each stored hash, and for whether each saved outcome is linked to
+that row's decision.
 """
 
 from __future__ import annotations
@@ -24,9 +25,21 @@ class HashChecker(Protocol):
         """True, false, or None when the check did not answer."""
 
 
+class LinkChecker(Protocol):
+    def linked(
+        self,
+        *,
+        agent_public_key: str,
+        outcome_event_hash: str,
+        decision_event_hash: str,
+    ) -> bool | None:
+        """True, false, or None when the check did not answer."""
+
+
 def compare_records(
     records: list[LocalRecord | UnreadableLocalRow],
     checker: HashChecker,
+    link_checker: LinkChecker,
 ) -> list[str]:
     """Lines that do not line up. An empty list means the record lines up."""
     problems: list[str] = []
@@ -92,6 +105,9 @@ def compare_records(
                 problems.append(
                     f"the ledger check did not answer for outcome {record.outcome_event_hash}"
                 )
+                problems.append(
+                    f"the ledger link check did not answer for outcome {record.outcome_event_hash}"
+                )
             else:
                 _ask(
                     problems,
@@ -101,6 +117,13 @@ def compare_records(
                     field="result_sha256",
                     digest=outcome_digest,
                     label=f"outcome {record.outcome_event_hash}",
+                )
+                _ask_link(
+                    problems,
+                    link_checker,
+                    agent_public_key=public_key,
+                    outcome_event_hash=record.outcome_event_hash,
+                    decision_event_hash=decision,
                 )
     return problems
 
@@ -130,3 +153,31 @@ def _ask(
         problems.append(f"the ledger does not match {label}")
         return
     problems.append(f"the ledger check did not answer for {label}")
+
+
+def _ask_link(
+    problems: list[str],
+    checker: LinkChecker,
+    *,
+    agent_public_key: str,
+    outcome_event_hash: str,
+    decision_event_hash: str,
+) -> None:
+    try:
+        answer = checker.linked(
+            agent_public_key=agent_public_key,
+            outcome_event_hash=outcome_event_hash,
+            decision_event_hash=decision_event_hash,
+        )
+    except Exception:
+        answer = None
+    if answer is True:
+        return
+    if answer is False:
+        problems.append(
+            f"the ledger links outcome {outcome_event_hash} to a different decision than {decision_event_hash}"
+        )
+        return
+    problems.append(
+        f"the ledger link check did not answer for outcome {outcome_event_hash}"
+    )
