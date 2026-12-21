@@ -6,7 +6,10 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,7 +22,14 @@ from audifact_runtime.errors import ReceiptError
 from audifact_runtime.gate import OUTCOME_ERROR, flush_pending, gate_tool_call
 from audifact_runtime.hashing import canonical_json_bytes, sha256_hex
 from audifact_runtime.ledger import ManagedLedger, _agent_public_key_from_mcp
-from audifact_runtime.local import LocalFileError, LocalStore, _may_restrict, missing_record_log
+from audifact_runtime.local import (
+    LocalFileError,
+    LocalRecord,
+    LocalStore,
+    UnreadableLocalRow,
+    _may_restrict,
+    missing_record_log,
+)
 from audifact_runtime.pending import PendingOutcome, PendingStore
 from audifact_runtime.proxy import proxy_message
 
@@ -135,7 +145,7 @@ def test_database_and_directory_are_owner_only(tmp_path):
         assert store.records()
     finally:
         os.umask(previous)
-    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o755
     assert stat.S_IMODE(tmp_path.stat().st_mode) == parent_mode
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
     found = set()
@@ -157,6 +167,16 @@ def test_database_and_directory_are_owner_only(tmp_path):
     assert _may_restrict(Path("/dev/shm")) is False
     assert _may_restrict(Path("/home")) is False
     assert _may_restrict(Path.home()) is False
+    created_root = tmp_path / "created"
+    created = LocalStore(created_root / "nested" / "local.sqlite")
+    previous = os.umask(0o022)
+    try:
+        _remember(created, decision_event_hash=OTHER)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(created_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE((created_root / "nested").stat().st_mode) == 0o700
+    assert stat.S_IMODE(created.path.stat().st_mode) == 0o600
 
 
 def test_shared_directory_is_not_changed(tmp_path, monkeypatch):
@@ -173,6 +193,7 @@ def test_shared_directory_is_not_changed(tmp_path, monkeypatch):
 def test_database_operation_does_not_change_the_process_umask(tmp_path, monkeypatch):
     directory = tmp_path / "audifact-runtime"
     directory.mkdir()
+    directory_mode = stat.S_IMODE(directory.stat().st_mode)
     store = LocalStore(directory / "local.sqlite")
     started = threading.Event()
     release = threading.Event()
@@ -208,7 +229,7 @@ def test_database_operation_does_not_change_the_process_umask(tmp_path, monkeypa
         os.umask(previous)
     assert not worker.is_alive()
     assert holder.get("added") is True
-    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(directory.stat().st_mode) == directory_mode
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
 
 
@@ -480,7 +501,8 @@ def test_compare_reports_local_problems_and_asks_with_recomputed_hashes(tmp_path
     asked = FakeCheck(True)
     problems = compare_records(tampered.records(), asked)
     assert problems == [
-        f"local content no longer matches its stored hash for decision {DECISION}"
+        f"local content no longer matches its stored hash for decision {DECISION}",
+        f"an outcome is still waiting to be sent for decision {DECISION}",
     ]
     assert asked.calls[0]["digest"] == sha256_hex(real)
     assert asked.calls[0]["digest"] != "11" * 32
@@ -743,3 +765,248 @@ def test_managed_response_stores_the_public_key_and_not_a_private_key(monkeypatc
         {"result": {"structuredContent": {"agent_public_key": "from-structured"}}}
     )
     assert found == "from-structured"
+
+
+def test_decision_stays_pending_until_the_outcome_is_saved(tmp_path, monkeypatch):
+    store = LocalStore(tmp_path / "local.sqlite")
+    _remember(store)
+    row = store.records()[0]
+    assert isinstance(row, LocalRecord)
+    assert row.outcome_pending is True
+    assert row.outcome_bytes is None
+    assert store.mark_outcome_accepted(DECISION, OUTCOME) is True
+    still = store.records()[0]
+    assert isinstance(still, LocalRecord)
+    assert still.outcome_pending is True
+    assert still.outcome_bytes is None
+    assert still.outcome_event_hash is None
+
+    def fail(*_args, **_kwargs):
+        raise LocalFileError("nope")
+
+    monkeypatch.setattr(store, "remember_outcome", fail)
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        result = gate_tool_call(
+            "weather",
+            {"password": SECRET},
+            lambda: {"ok": True},
+            ledger=FakeLedger(),
+            timeout=2,
+            local=store,
+        )
+    assert result.ran is True
+    assert missing_record_log() in stderr.getvalue()
+    assert SECRET not in stderr.getvalue()
+    kept = store.records()[0]
+    assert isinstance(kept, LocalRecord)
+    assert kept.outcome_pending is True
+    assert kept.outcome_bytes is None
+
+    done = LocalStore(tmp_path / "done.sqlite")
+    _remember(done, decision_event_hash=OTHER)
+    _pair(done, decision=OTHER, pending=False)
+    saved = done.records()[0]
+    assert isinstance(saved, LocalRecord)
+    assert saved.outcome_pending is False
+    assert saved.outcome_bytes is not None
+
+
+def test_compare_reports_a_missing_outcome_that_is_not_pending(tmp_path, monkeypatch):
+    path = tmp_path / "local.sqlite"
+    store = LocalStore(path)
+    _remember(store)
+    store.close()
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE local_records SET outcome_pending = 0")
+    conn.commit()
+    conn.close()
+    problems = compare_records(LocalStore(path).records(), FakeCheck(True))
+    assert problems == [
+        f"an outcome is missing from the local record for decision {DECISION}"
+    ]
+
+    monkeypatch.setenv("AUDIFACT_API_KEY", "org-key")
+    monkeypatch.setenv("AUDIFACT_LOCAL_PATH", str(path))
+    monkeypatch.setenv("AUDIFACT_BASE_URL", "http://127.0.0.1:9")
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return True
+
+    monkeypatch.setattr("audifact_runtime.check.requests.post", lambda *args, **kwargs: Resp())
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        code = main(["compare"])
+    assert code == 1
+    report = stdout.getvalue()
+    assert f"an outcome is missing from the local record for decision {DECISION}" in report
+    assert "still waiting" not in report
+
+
+def test_compare_reports_a_row_it_cannot_read(tmp_path):
+    path = tmp_path / "local.sqlite"
+    store = LocalStore(path)
+    _pair(store)
+    _remember(store, decision_event_hash=OTHER)
+    store.close()
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "UPDATE local_records SET tool_name = '' WHERE decision_event_hash = ?",
+        (OTHER,),
+    )
+    conn.execute(
+        """
+        INSERT INTO local_records (
+            decision_event_hash, outcome_pending, agent_name, tool_name,
+            decision_bytes, tool_call_sha256
+        ) VALUES ('', 1, 'audifact-runtime', 'weather', ?, ?)
+        """,
+        (b"{}", "ab" * 32),
+    )
+    conn.commit()
+    conn.close()
+    rows = LocalStore(path).records()
+    checker = FakeCheck(True)
+    problems = compare_records(rows, checker)
+    assert f"the local row {OTHER} could not be read" in problems
+    assert any(
+        line.startswith("the local row row ") and line.endswith(" could not be read")
+        for line in problems
+    )
+    assert SECRET not in "\n".join(problems)
+    asked = [item["event_hash"] for item in checker.calls]
+    assert DECISION in asked
+    assert OTHER not in asked
+    assert "" not in asked
+    assert any(isinstance(row, UnreadableLocalRow) and row.name == OTHER for row in rows)
+
+
+def test_a_writer_waits_out_a_lock_and_keeps_the_row(tmp_path):
+    path = tmp_path / "local.sqlite"
+    store = LocalStore(path)
+    _remember(store)
+    store.close()
+    holder = sqlite3.connect(path, timeout=5, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    reached = threading.Event()
+    finished = threading.Event()
+    errors = []
+
+    def writer():
+        other = LocalStore(path)
+        reached.set()
+        try:
+            _remember(other, decision_event_hash=OTHER)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert reached.wait(2)
+        time.sleep(0.4)
+        assert not finished.is_set()
+        holder.execute("COMMIT")
+    finally:
+        holder.close()
+    assert finished.wait(5)
+    thread.join(2)
+    assert errors == []
+    saved = [
+        row.decision_event_hash
+        for row in LocalStore(path).records()
+        if isinstance(row, LocalRecord)
+    ]
+    assert OTHER in saved
+    assert DECISION in saved
+
+
+def test_a_locked_write_is_retried_and_the_tool_still_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr("audifact_runtime.local._BUSY_TIMEOUT_MS", 50)
+    monkeypatch.setattr("audifact_runtime.local._WRITE_ATTEMPTS", 2)
+    path = tmp_path / "local.sqlite"
+    seed = LocalStore(path)
+    _remember(seed, decision_event_hash="00" * 32)
+    seed.close()
+    connects = []
+    real_connect = sqlite3.connect
+
+    def counting(database, timeout=5.0, **kwargs):
+        connects.append(timeout)
+        return real_connect(database, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr("audifact_runtime.local.sqlite3.connect", counting)
+    holder = sqlite3.connect(path, timeout=0.05, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = gate_tool_call(
+                "weather",
+                {"password": SECRET},
+                lambda: {"ok": True},
+                ledger=FakeLedger(),
+                timeout=2,
+                local=LocalStore(path),
+            )
+    finally:
+        holder.execute("COMMIT")
+        holder.close()
+    assert result.ran is True
+    assert result.tool_result == {"ok": True}
+    logged = stderr.getvalue()
+    assert missing_record_log() in logged
+    assert SECRET not in logged
+    assert len(connects) >= 2
+    kept = [
+        row.decision_event_hash
+        for row in LocalStore(path).records()
+        if isinstance(row, LocalRecord)
+    ]
+    assert "00" * 32 in kept
+
+
+def test_overlapping_processes_keep_every_local_row(tmp_path):
+    path = tmp_path / "local.sqlite"
+    store = LocalStore(path)
+    _remember(store, decision_event_hash="00" * 32)
+    store.close()
+    script = """
+import sys
+from pathlib import Path
+from audifact_runtime.local import LocalStore
+store = LocalStore(Path(sys.argv[1]))
+store.remember_decision(
+    decision_event_hash=sys.argv[2],
+    agent_name="audifact-runtime",
+    agent_public_key="agent-public-key",
+    tool_name="weather",
+    decision_bytes=b"{}",
+    tool_call_sha256="ab" * 32,
+)
+store.close()
+"""
+    hashes = [f"{index + 1:02x}" * 32 for index in range(4)]
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(path), decision],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for decision in hashes
+    ]
+    for proc in procs:
+        _out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err.decode()
+    found = {
+        row.decision_event_hash
+        for row in LocalStore(path).records()
+        if isinstance(row, LocalRecord)
+    }
+    assert set(hashes) <= found
+    assert "00" * 32 in found

@@ -31,6 +31,17 @@ _SQLITE_HEADER = b"SQLite format 3\x00"
 
 _MISSING = "the local record is missing."
 
+# Well above the old 200 ms wait, so overlapping processes can finish a write.
+_BUSY_TIMEOUT_MS = 5000
+_WRITE_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class UnreadableLocalRow:
+    """A row compare must report. The name is the decision hash, or the row id."""
+
+    name: str
+
 
 @dataclass(frozen=True)
 class LocalRecord:
@@ -80,11 +91,11 @@ class LocalStore:
         except Exception:
             return
 
-    def records(self) -> list[LocalRecord]:
-        def work(conn: sqlite3.Connection) -> list[LocalRecord]:
+    def records(self) -> list[LocalRecord | UnreadableLocalRow]:
+        def work(conn: sqlite3.Connection) -> list[LocalRecord | UnreadableLocalRow]:
             rows = conn.execute(
                 """
-                SELECT decision_event_hash, outcome_event_hash, outcome_pending,
+                SELECT rowid, decision_event_hash, outcome_event_hash, outcome_pending,
                        agent_name, tool_name, decision_bytes, outcome_bytes,
                        tool_call_sha256, result_sha256, agent_public_key,
                        linked_decision_event_hash
@@ -92,12 +103,7 @@ class LocalStore:
                 ORDER BY decision_event_hash
                 """
             ).fetchall()
-            found: list[LocalRecord] = []
-            for row in rows:
-                parsed = _parse_row(row)
-                if parsed is not None:
-                    found.append(parsed)
-            return found
+            return [_read_row(row) for row in rows]
 
         return self._run(work)
 
@@ -126,7 +132,7 @@ class LocalStore:
                         agent_name, tool_name, decision_bytes, outcome_bytes,
                         tool_call_sha256, result_sha256, agent_public_key,
                         linked_decision_event_hash
-                    ) VALUES (?, NULL, 0, ?, ?, ?, NULL, ?, NULL, ?, NULL)
+                    ) VALUES (?, NULL, 1, ?, ?, ?, NULL, ?, NULL, ?, NULL)
                     """,
                     (
                         decision_event_hash,
@@ -226,12 +232,12 @@ class LocalStore:
         decision_event_hash: str,
         outcome_event_hash: str | None,
     ) -> bool:
-        """Clear the pending flag. Keep an outcome event hash that is already stored."""
+        """Clear the pending flag only when the outcome bytes are already stored."""
 
         def work(conn: sqlite3.Connection) -> bool:
             found = conn.execute(
                 """
-                SELECT outcome_event_hash
+                SELECT outcome_event_hash, outcome_bytes
                 FROM local_records
                 WHERE decision_event_hash = ?
                 """,
@@ -239,6 +245,8 @@ class LocalStore:
             ).fetchone()
             if found is None:
                 return False
+            if found[1] is None:
+                return True
             kept = outcome_event_hash or found[0]
             conn.execute(
                 """
@@ -255,30 +263,45 @@ class LocalStore:
 
     def _run(self, work):
         with self._thread_lock:
-            try:
-                conn = self._connection()
-                self._chmod_files()
-                conn.execute("BEGIN IMMEDIATE")
-            except LocalFileError:
-                raise
-            except sqlite3.Error:
-                self._drop_connection()
-                raise LocalFileError("Could not write the local record.") from None
-            try:
-                result = work(conn)
-                conn.execute("COMMIT")
-            except LocalFileError:
-                self._rollback()
-                raise
-            except sqlite3.Error:
-                self._rollback()
-                self._drop_connection()
-                raise LocalFileError("Could not write the local record.") from None
-            except Exception:
-                self._rollback()
-                raise
+            for attempt in range(_WRITE_ATTEMPTS):
+                try:
+                    return self._run_once(work)
+                except sqlite3.OperationalError:
+                    self._rollback()
+                    self._drop_connection()
+                    if attempt + 1 == _WRITE_ATTEMPTS:
+                        raise LocalFileError("Could not write the local record.") from None
+            raise LocalFileError("Could not write the local record.")
+
+    def _run_once(self, work):
+        try:
+            conn = self._connection()
             self._chmod_files()
-            return result
+            conn.execute("BEGIN IMMEDIATE")
+        except LocalFileError:
+            raise
+        except sqlite3.OperationalError:
+            raise
+        except sqlite3.Error:
+            self._drop_connection()
+            raise LocalFileError("Could not write the local record.") from None
+        try:
+            result = work(conn)
+            conn.execute("COMMIT")
+        except LocalFileError:
+            self._rollback()
+            raise
+        except sqlite3.OperationalError:
+            raise
+        except sqlite3.Error:
+            self._rollback()
+            self._drop_connection()
+            raise LocalFileError("Could not write the local record.") from None
+        except Exception:
+            self._rollback()
+            raise
+        self._chmod_files()
+        return result
 
     def _connection(self) -> sqlite3.Connection:
         self._ensure_directory()
@@ -288,19 +311,26 @@ class LocalStore:
         try:
             conn = sqlite3.connect(
                 self.path,
-                timeout=0.2,
+                timeout=_BUSY_TIMEOUT_MS / 1000,
                 isolation_level=None,
                 check_same_thread=False,
             )
+        except sqlite3.OperationalError:
+            self._chmod_files()
+            raise
         except sqlite3.Error:
             self._chmod_files()
             raise LocalFileError("Could not write the local record.") from None
         self._chmod_files()
         try:
-            conn.execute("PRAGMA busy_timeout=200")
+            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
             conn.execute("PRAGMA journal_mode=WAL")
             self._ensure_schema(conn)
             self._chmod_files()
+        except sqlite3.OperationalError:
+            conn.close()
+            self._chmod_files()
+            raise
         except sqlite3.Error:
             conn.close()
             self._chmod_files()
@@ -345,11 +375,10 @@ class LocalStore:
             try:
                 path.mkdir(mode=0o700)
             except FileExistsError:
-                pass
+                continue
             except OSError:
                 raise LocalFileError("Could not write the local record.") from None
             self._chmod_directory(path)
-        self._chmod_directory(directory)
 
     def _chmod_directory(self, directory: Path) -> None:
         if not _may_restrict(directory):
@@ -427,6 +456,23 @@ def _may_restrict(directory: Path) -> bool:
     except OSError:
         pass
     return all(path not in blocked for path in candidates)
+
+
+def _read_row(row: Any) -> LocalRecord | UnreadableLocalRow:
+    try:
+        rowid = row[0]
+        body = row[1:]
+    except (TypeError, IndexError):
+        return UnreadableLocalRow(name="row")
+    parsed = _parse_row(body)
+    if parsed is not None:
+        return parsed
+    decision = body[0] if body else None
+    if isinstance(decision, str) and decision:
+        return UnreadableLocalRow(name=decision)
+    if isinstance(rowid, int):
+        return UnreadableLocalRow(name=f"row {rowid}")
+    return UnreadableLocalRow(name="row")
 
 
 def _parse_row(row: Any) -> LocalRecord | None:

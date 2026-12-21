@@ -168,11 +168,11 @@ Use the same signing mode for a decision and its outcome. Managed and client-sig
 
 Each gated `tools/call` that receives a decision receipt is also saved in `~/.local/state/audifact-runtime/local.sqlite`. `AUDIFACT_LOCAL_PATH` sets a different file path. This file is separate from `pending.sqlite`. Pending rows are removed after Audifact accepts the outcome. The local row stays.
 
-The directory is owner-only (mode 0700). The database file is owner read and write only (mode 0600), and so are SQLite's `-wal`, `-shm`, and `-journal` files when they exist. The runtime does not change the mode of a shared directory such as `/tmp` or the home directory itself.
+A directory the runtime creates is owner-only (mode 0700). A directory that already exists is left as it is, including a shared directory such as `/tmp` or the home directory. The database file is owner read and write only (mode 0600), and so are SQLite's `-wal`, `-shm`, and `-journal` files when they exist.
 
-A row stores the decision event hash, the outcome event hash when there is one, whether that outcome is still waiting to be sent, the agent name, the tool name, the canonical bytes that were hashed, `tool_call_sha256`, and `result_sha256`. Decision bytes are the canonical JSON of the arguments and the tool name. Outcome bytes are the canonical JSON of the tool server's JSON-RPC response, or `{"error_type": "..."}` when the tool raised or the result was not JSON. None of that content is sent to Audifact.
+A row stores the decision event hash, the outcome event hash when there is one, whether that outcome is still pending, the agent name, the tool name, the canonical bytes that were hashed, `tool_call_sha256`, and `result_sha256`. Decision bytes are the canonical JSON of the arguments and the tool name. Outcome bytes are the canonical JSON of the tool server's JSON-RPC response, or `{"error_type": "..."}` when the tool raised or the result was not JSON. None of that content is sent to Audifact. A new decision row stays pending until those outcome bytes are saved. If that save fails, or the process stops before it, the row stays pending.
 
-If the local save fails, the tool still runs. The log says `audifact-runtime: the local record is missing.` The gating rule does not change.
+If the local save fails, the tool still runs. The runtime waits for a lock on this file and retries the write before giving up. The log says `audifact-runtime: the local record is missing.` The gating rule does not change.
 
 ```bash
 audifact-runtime compare
@@ -180,7 +180,7 @@ audifact-runtime compare
 
 Compare reads that file. It does not start the proxy, and it does not send pending outcomes. For each row it recomputes both hashes from the saved bytes and checks them against the hashes stored in that row. It then asks Audifact, once for each local decision hash and once for each local outcome hash, whether the hash computed from those bytes matches the ledger. The request is the org API key, the agent public key, the event hash, the field (`tool_call_sha256` or `result_sha256`), and that hash. The server answers true or false and does not return the stored field. A true means the local hash matches the ledger. A false means it does not match, or the event is not there for this agent.
 
-Compare prints a line when local content no longer matches its stored hash, when an outcome is still waiting to be sent, when an outcome is linked to a different decision, when the ledger answers false, or when the check does not answer. It exits nonzero if any of those is true, and if the local file is not there. It does not upload the local contents. It does not list this agent's other ledger events.
+Compare prints a line when local content no longer matches its stored hash, when an outcome is still waiting to be sent, when an outcome is missing from the local record and that row is not pending, when an outcome is linked to a different decision, when a local row could not be read, when the ledger answers false, or when the check does not answer. It names a row it could not read and does not skip it. It exits nonzero if any of those is true, and if the local file is not there. It does not upload the local contents. It does not list this agent's other ledger events.
 
 ## Limit
 

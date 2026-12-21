@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Protocol
 
 from audifact_runtime.hashing import sha256_hex
-from audifact_runtime.local import LocalRecord
+from audifact_runtime.local import LocalRecord, UnreadableLocalRow
 
 
 class HashChecker(Protocol):
@@ -24,11 +24,17 @@ class HashChecker(Protocol):
         """True, false, or None when the check did not answer."""
 
 
-def compare_records(records: list[LocalRecord], checker: HashChecker) -> list[str]:
+def compare_records(
+    records: list[LocalRecord | UnreadableLocalRow],
+    checker: HashChecker,
+) -> list[str]:
     """Lines that do not line up. An empty list means the record lines up."""
     problems: list[str] = []
     outcome_owners: dict[str, str] = {}
     for record in records:
+        if isinstance(record, UnreadableLocalRow):
+            problems.append(f"the local row {record.name} could not be read")
+            continue
         decision = record.decision_event_hash
         decision_digest = sha256_hex(record.decision_bytes)
         outcome_digest = (
@@ -44,7 +50,11 @@ def compare_records(records: list[LocalRecord], checker: HashChecker) -> list[st
             problems.append(
                 f"local content no longer matches its stored hash for decision {decision}"
             )
-        if record.outcome_pending:
+        if record.outcome_bytes is None and not record.outcome_pending:
+            problems.append(
+                f"an outcome is missing from the local record for decision {decision}"
+            )
+        elif record.outcome_pending:
             problems.append(
                 f"an outcome is still waiting to be sent for decision {decision}"
             )
