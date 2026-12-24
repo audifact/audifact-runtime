@@ -2,7 +2,7 @@
 
 A client-side proxy that requires an Audifact receipt before an MCP tool call runs.
 
-The harness points its MCP server address at this process. This process writes a decision to Audifact, waits for an `event_hash`, and only then forwards `tools/call` to the real MCP server. When the tool returns or fails, it writes an outcome linked with `decision_event_hash`.
+The harness points its MCP server address at this process. This process writes a decision to Audifact, waits for an `event_hash`, and only then forwards `tools/call` to the real MCP server. When the tool returns or fails, it writes an outcome with `decision_event_hash`.
 
 Setup messages, tool listings, and reads are forwarded as they are. Only `tools/call` is gated.
 
