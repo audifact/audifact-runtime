@@ -13,7 +13,7 @@ This package does not change the Audifact server. It talks to the server as a cl
 Python 3.10 or newer.
 
 ```bash
-pip install "audifact-runtime @ git+ssh://git@github.com/audifact/audifact-runtime.git"
+pip install "git+https://github.com/audifact/audifact-runtime.git@v0.1.0"
 ```
 
 From a checkout:
@@ -199,3 +199,7 @@ pytest
 ```
 
 Tests use a fake Audifact and a fake tool server. They do not call a live Audifact API.
+
+## License
+
+MIT. See LICENSE.

@@ -7,7 +7,16 @@ name = "audifact-runtime"
 version = "0.1.0"
 description = "Require an Audifact receipt before an MCP tool call runs."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "audifact-sdk @ git+https://github.com/audifact/audifact-sdk.git@v0.5.0",
     "requests>=2.31.0",
@@ -22,6 +31,8 @@ audifact-runtime = "audifact_runtime.__main__:main"
 [project.urls]
 Homepage = "https://github.com/audifact/audifact-runtime"
 Repository = "https://github.com/audifact/audifact-runtime"
+Documentation = "https://github.com/audifact/audifact-runtime#readme"
+Issues = "https://github.com/audifact/audifact-runtime/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
