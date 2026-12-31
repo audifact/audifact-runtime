@@ -85,6 +85,56 @@ def _objects_from_payload(payload: str) -> Iterator[dict[str, Any]]:
     print(_SSE_SKIPPED, file=sys.stderr)
 
 
+def _iter_sse_events(
+    lines: Iterable[str],
+) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """Yield ``(event_index, objects)`` for each SSE event.
+
+    Data lines of one event are joined with newlines. The event ends at a
+    blank line, or when the line iterator ends. A JSON array is one event
+    and each object in it shares that event's index. The next event is not
+    read until the caller asks for the next pair.
+    """
+    data_lines: list[str] = []
+    index = 0
+
+    def take() -> tuple[int, list[dict[str, Any]]]:
+        nonlocal index
+        payload = "\n".join(data_lines)
+        data_lines.clear()
+        current = index
+        index += 1
+        return current, list(_objects_from_payload(payload))
+
+    for line in lines:
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", "replace")
+        line = line.rstrip("\r")
+        if line == "":
+            if data_lines:
+                yield take()
+            continue
+        if line.startswith("data:"):
+            data_lines.append(_data_field(line))
+    if data_lines:
+        yield take()
+
+
+def _iter_sse_indexed(
+    lines: Iterable[str],
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Yield ``(event_index, object)`` from SSE events.
+
+    Objects parsed from one event share an index. Asking for another
+    object after the last one in an event reads the next event. A caller
+    that must not wait on a later event should use ``_iter_sse_events``
+    and stop before asking for the next pair.
+    """
+    for event_index, objects in _iter_sse_events(lines):
+        for obj in objects:
+            yield event_index, obj
+
+
 def _iter_sse_objects(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
     """Yield JSON objects from SSE events.
 
@@ -92,20 +142,8 @@ def _iter_sse_objects(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
     blank line, or when the line iterator ends. A JSON array yields each
     object in that array.
     """
-    data_lines: list[str] = []
-    for line in lines:
-        if isinstance(line, bytes):
-            line = line.decode("utf-8", "replace")
-        line = line.rstrip("\r")
-        if line == "":
-            if data_lines:
-                yield from _objects_from_payload("\n".join(data_lines))
-                data_lines = []
-            continue
-        if line.startswith("data:"):
-            data_lines.append(_data_field(line))
-    if data_lines:
-        yield from _objects_from_payload("\n".join(data_lines))
+    for _event_index, obj in _iter_sse_indexed(lines):
+        yield obj
 
 
 def _response_lines(resp: requests.Response) -> Iterator[str]:
@@ -244,21 +282,44 @@ class HttpUpstream:
     def _exchange_sse(self, resp: requests.Response, wanted: Any) -> dict[str, Any]:
         """Forward server requests and notifications until the tool reply.
 
-        The tool reply is the first event whose id matches this call and
-        which has no method. Reading stops at that reply. The caller closes
-        the upstream response, so a stream that stays open does not hold the
-        call. A stream that is only that reply is not forwarded here. The
-        caller returns it as JSON.
+        The tool reply is the first object whose id matches this call and
+        which has no method. Objects before it are forwarded. A later
+        object in that same event is forwarded when it has a method.
+        Reading stops at the end of that event. A later event is not read,
+        so a stream that stays open does not hold the call. When that
+        event's reply was not already on the stream and nothing after it
+        is forwarded, the caller returns the reply as JSON.
         """
         try:
-            for event in _iter_sse_dicts(resp):
-                is_reply = event.get("id") == wanted and "method" not in event
-                if is_reply:
-                    if self._sink is not None and self._sink.started:
-                        self._sink.send(event, result=True)
-                    return event
-                if self._sink is not None:
-                    self._sink.send(event)
+            # objects is one whole event. Returning does not ask for the
+            # next event, so an open stream still ends at the reply.
+            for _event_index, objects in _iter_sse_events(_response_lines(resp)):
+                reply: dict[str, Any] | None = None
+                trailing: list[dict[str, Any]] = []
+                for obj in objects:
+                    is_reply = (
+                        reply is None
+                        and obj.get("id") == wanted
+                        and "method" not in obj
+                    )
+                    if is_reply:
+                        reply = obj
+                        continue
+                    if reply is None:
+                        if self._sink is not None:
+                            self._sink.send(obj)
+                        continue
+                    if "method" in obj and self._sink is not None:
+                        trailing.append(obj)
+                if reply is None:
+                    continue
+                if self._sink is not None and (self._sink.started or trailing):
+                    # result=True marks the reply delivered. was_sent then
+                    # keeps the batch path from sending that reply again.
+                    self._sink.send(reply, result=True)
+                    for note in trailing:
+                        self._sink.send(note)
+                return reply
         except requests.RequestException:
             raise ToolServerError("The tool server rejected the call.") from None
         _log_unread_sse()

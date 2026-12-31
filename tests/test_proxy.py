@@ -2452,3 +2452,227 @@ def test_http_single_tools_call_missing_sse_reply_is_still_a_failure(capsys):
     assert ledger.outcomes[0]["result_sha256"] == result_sha256(
         {"error_type": "ToolServerError"}
     )
+
+
+def _tool_reply(message, text):
+    return {
+        "jsonrpc": "2.0",
+        "id": message["id"],
+        "result": {"content": [{"type": "text", "text": text}]},
+    }
+
+
+def _progress(note):
+    return {
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {"note": note},
+    }
+
+
+def _sse_array(items):
+    return b"data: " + json.dumps(items, separators=(",", ":")).encode() + b"\n\n"
+
+
+def _assert_tool_outcome(ledger, reply):
+    assert ledger.order == ["decision", "outcome"]
+    assert len(ledger.decisions) == 1
+    assert len(ledger.outcomes) == 1
+    assert ledger.outcomes[0]["success"] is True
+    assert ledger.outcomes[0]["result_sha256"] == result_sha256(reply)
+
+
+def test_http_sse_forwards_a_notification_after_the_reply_in_the_same_event():
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            reply = _tool_reply(message, "ok")
+            _begin_sse(self)
+            _write_chunk(self, _sse_array([reply, _progress("after")]))
+            _end_chunk(self)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            events, _text = _collect_sse(resp)
+    assert len(events) == 2
+    assert events[0]["id"] == 4
+    assert "method" not in events[0]
+    assert events[0]["result"]["content"][0]["text"] == "ok"
+    assert events[1]["method"] == "notifications/progress"
+    assert events[1]["params"]["note"] == "after"
+    assert [item.get("id") for item in events].count(4) == 1
+    assert runs == ["weather"]
+    _assert_tool_outcome(ledger, events[0])
+
+
+def test_http_sse_forwards_a_same_event_notification_after_an_earlier_event():
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            reply = _tool_reply(message, "ok")
+            _begin_sse(self)
+            _write_chunk(self, _sse_bytes(_progress("before")))
+            _write_chunk(self, _sse_array([reply, _progress("after")]))
+            _end_chunk(self)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            events, _text = _collect_sse(resp)
+    assert [item.get("method") for item in events] == [
+        "notifications/progress",
+        None,
+        "notifications/progress",
+    ]
+    assert events[0]["params"]["note"] == "before"
+    assert events[1]["id"] == 4
+    assert "method" not in events[1]
+    assert events[1]["result"]["content"][0]["text"] == "ok"
+    assert events[2]["params"]["note"] == "after"
+    assert [item.get("id") for item in events].count(4) == 1
+    assert runs == ["weather"]
+    _assert_tool_outcome(ledger, events[1])
+
+
+def test_http_batch_forwards_a_notification_after_the_tool_reply_in_the_same_event():
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            if message.get("method") == "ping":
+                _send_json(
+                    self,
+                    {"jsonrpc": "2.0", "id": message["id"], "result": {"pong": True}},
+                )
+                return
+            runs.append(message["params"]["name"])
+            reply = _tool_reply(message, "ok")
+            _begin_sse(self)
+            _write_chunk(self, _sse_array([reply, _progress("after")]))
+            _end_chunk(self)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(
+                [
+                    _call(4, arguments={"city": "Paris"}),
+                    {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+                ]
+            ).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            events, _text = _collect_sse(resp)
+    assert [item.get("id") for item in events] == [4, None, 7]
+    assert "method" not in events[0]
+    assert events[0]["result"]["content"][0]["text"] == "ok"
+    assert events[1]["method"] == "notifications/progress"
+    assert events[1]["params"]["note"] == "after"
+    assert events[2]["result"]["pong"] is True
+    assert [item.get("id") for item in events].count(4) == 1
+    assert [item.get("id") for item in events].count(7) == 1
+    assert runs == ["weather"]
+    _assert_tool_outcome(ledger, events[0])
+
+
+def test_http_sse_does_not_wait_for_a_notification_in_a_later_event():
+    release = threading.Event()
+    holding = threading.Event()
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            _begin_sse(self)
+            _write_chunk(self, _sse_bytes(_tool_reply(message, "held")))
+            holding.set()
+            release.wait(5)
+            try:
+                _write_chunk(self, _sse_bytes(_progress("later")))
+            except OSError:
+                return
+            _end_chunk(self)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    try:
+        with _proxied_tool(ToolHandler) as (ledger, base):
+            started = time.monotonic()
+            resp = requests.post(
+                base,
+                data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                },
+                timeout=2,
+            )
+            elapsed = time.monotonic() - started
+            assert holding.wait(1)
+            assert not release.is_set()
+            assert elapsed < 1.5
+            assert resp.status_code == 200
+            assert "text/event-stream" not in resp.headers.get("Content-Type", "")
+            body = resp.json()
+            assert body["id"] == 4
+            assert body["result"]["content"][0]["text"] == "held"
+            assert "later" not in resp.text
+            assert "notifications/progress" not in resp.text
+            assert runs == ["weather"]
+            _assert_tool_outcome(ledger, body)
+    finally:
+        release.set()
