@@ -284,7 +284,7 @@ class HttpUpstream:
 
         The tool reply is the first object whose id matches this call and
         which has no method. Objects before it are forwarded. A later
-        object in that same event is forwarded when it has a method.
+        object in that same event is forwarded when its method is a string.
         Reading stops at the end of that event. A later event is not read,
         so a stream that stays open does not hold the call. When that
         event's reply was not already on the stream and nothing after it
@@ -309,7 +309,7 @@ class HttpUpstream:
                         if self._sink is not None:
                             self._sink.send(obj)
                         continue
-                    if "method" in obj and self._sink is not None:
+                    if isinstance(obj.get("method"), str) and self._sink is not None:
                         trailing.append(obj)
                 if reply is None:
                     continue

@@ -2524,6 +2524,69 @@ def test_http_sse_forwards_a_notification_after_the_reply_in_the_same_event():
     _assert_tool_outcome(ledger, events[0])
 
 
+def test_http_sse_skips_a_trailing_object_whose_method_is_not_a_string():
+    runs = []
+
+    class ToolHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802
+            message = _read_request(self)
+            runs.append(message["params"]["name"])
+            reply = _tool_reply(message, "ok")
+            _begin_sse(self)
+            _write_chunk(
+                self,
+                _sse_array(
+                    [
+                        reply,
+                        {
+                            "jsonrpc": "2.0",
+                            "method": None,
+                            "params": {"note": "null-method"},
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": 5,
+                            "params": {"note": "number-method"},
+                        },
+                        _progress("kept"),
+                    ]
+                ),
+            )
+            _end_chunk(self)
+
+        def log_message(self, fmt, *args):
+            return None
+
+    with _proxied_tool(ToolHandler) as (ledger, base):
+        with requests.post(
+            base,
+            data=json.dumps(_call(4, arguments={"city": "Paris"})).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            stream=True,
+            timeout=5,
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            events, text = _collect_sse(resp)
+    assert [item.get("method") for item in events] == [
+        None,
+        "notifications/progress",
+    ]
+    assert events[0]["id"] == 4
+    assert events[0]["result"]["content"][0]["text"] == "ok"
+    assert events[1]["params"]["note"] == "kept"
+    assert "null-method" not in text
+    assert "number-method" not in text
+    assert [item.get("id") for item in events].count(4) == 1
+    assert runs == ["weather"]
+    _assert_tool_outcome(ledger, events[0])
+
+
 def test_http_sse_forwards_a_same_event_notification_after_an_earlier_event():
     runs = []
 
